@@ -27,7 +27,7 @@ async fn main() -> Result<()> {
     }
 
     let store = OverrideStore::open(&config.db_path)?;
-    let chain = SubxtKusama::connect_with_retry(&config.rpc_url).await;
+    let chain = SubxtKusama::connect_with_retry(&config.rpc_url, &config.people_rpc_url).await;
     let prefix = config.prefix.clone();
     let event_chain = chain.clone();
     let society = Arc::new(Society::new(chain.clone(), store));
@@ -47,6 +47,25 @@ async fn main() -> Result<()> {
             .await;
     });
 
+    let candidate_chain = chain.clone();
+    let candidate_notifications = notifications.clone();
+    let candidate_society = society.clone();
+    let candidate_prefix = prefix.clone();
+    tokio::spawn(async move {
+        candidate_chain
+            .watch_candidate_changes(|event| {
+                let notifications = candidate_notifications.clone();
+                let society = candidate_society.clone();
+                let prefix = candidate_prefix.clone();
+                async move {
+                    notifications
+                        .announce_event(society.as_ref(), &prefix, &event)
+                        .await
+                }
+            })
+            .await;
+    });
+
     let events_notifications = notifications.clone();
     let events_society = society.clone();
     tokio::spawn(async move {
@@ -56,20 +75,9 @@ async fn main() -> Result<()> {
                 let society = events_society.clone();
                 let prefix = prefix.clone();
                 async move {
-                    // Retain this event until delivery succeeds; reconnecting the
-                    // best-block subscription alone does not replay a failed event.
-                    loop {
-                        match notifications
-                            .announce_event(society.as_ref(), &prefix, &event)
-                            .await
-                        {
-                            Ok(()) => return Ok(()),
-                            Err(err) => {
-                                tracing::error!(?err, "failed to announce society event; retrying");
-                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                            }
-                        }
-                    }
+                    notifications
+                        .announce_event(society.as_ref(), &prefix, &event)
+                        .await
                 }
             })
             .await;

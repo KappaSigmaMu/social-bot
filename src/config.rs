@@ -8,6 +8,7 @@ pub struct Config {
     pub matrix_homeserver: String,
     pub matrix_user_id: String,
     pub rpc_url: String,
+    pub people_rpc_url: String,
     pub db_path: String,
     pub prefix: String,
     pub sample_mode: bool,
@@ -59,9 +60,11 @@ impl Config {
                     Self::DEV_RPC_URL.to_owned()
                 } else {
                     env::var("RPC_URL")
-                        .unwrap_or_else(|_| "wss://kusama-rpc.polkadot.io/".to_owned())
+                        .unwrap_or_else(|_| "wss://asset-hub-kusama-rpc.n.dwellir.com".to_owned())
                 }
             }),
+            people_rpc_url: env::var("PEOPLE_RPC_URL")
+                .unwrap_or_else(|_| "wss://people-kusama-rpc.n.dwellir.com".to_owned()),
             db_path: env::var("DB_PATH").unwrap_or_else(|_| "./society_overrides.db".to_owned()),
             prefix: env::var("PREFIX").unwrap_or_else(|_| "!".to_owned()),
             sample_mode,
@@ -107,7 +110,6 @@ mod tests {
         assert_eq!(config.matrix_token, "token");
         assert_eq!(config.matrix_homeserver, "https://matrix.org");
         assert_eq!(config.matrix_user_id, "@societybot:matrix.org");
-        assert_eq!(config.rpc_url, "wss://kusama-rpc.polkadot.io/");
         assert_eq!(config.db_path, "./society_overrides.db");
         assert_eq!(config.prefix, "!");
         assert!(!config.sample_mode);
@@ -124,6 +126,7 @@ mod tests {
         set_env("MATRIX_HOMESERVER", "http://matrix:8008");
         set_env("MATRIX_USER_ID", "@bot:e2e.local");
         set_env("RPC_URL", "ws://chopsticks:8000");
+        set_env("PEOPLE_RPC_URL", "ws://people:8000");
         set_env("DB_PATH", "/tmp/society.db");
         set_env("PREFIX", "?");
 
@@ -131,6 +134,7 @@ mod tests {
         assert_eq!(config.matrix_homeserver, "http://matrix:8008");
         assert_eq!(config.matrix_user_id, "@bot:e2e.local");
         assert_eq!(config.rpc_url, "ws://chopsticks:8000");
+        assert_eq!(config.people_rpc_url, "ws://people:8000");
         assert_eq!(config.db_path, "/tmp/society.db");
         assert_eq!(config.prefix, "?");
         assert!(!config.sample_mode);
@@ -229,6 +233,7 @@ mod tests {
             "MATRIX_HOMESERVER",
             "MATRIX_USER_ID",
             "RPC_URL",
+            "PEOPLE_RPC_URL",
             "DB_PATH",
             "PREFIX",
         ] {

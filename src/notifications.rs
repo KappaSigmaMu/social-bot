@@ -47,6 +47,8 @@ fn event_key(event: &SocietyEvent) -> String {
         SocietyEventKind::Unbid => "unbid",
         SocietyEventKind::CandidateVote => "candidate-vote",
         SocietyEventKind::DefenderVote => "defender-vote",
+        SocietyEventKind::Inducted => "inducted",
+        SocietyEventKind::CandidateRemoved => "candidate-removed",
     };
     format!(
         "event:{}:{}:{kind}",
@@ -209,6 +211,22 @@ impl Notifications {
                     *approve,
                 )
             }
+            SocietyEvent::Inducted {
+                block_number,
+                address,
+                ..
+            } => messages::induction_message(
+                *block_number,
+                &Self::account(society, address, &mut mentions).await?,
+            ),
+            SocietyEvent::CandidateRemoved {
+                block_number,
+                address,
+                ..
+            } => messages::candidate_removed_message(
+                *block_number,
+                &Self::account(society, address, &mut mentions).await?,
+            ),
         };
         self.send(prefix, &key, &body, &mentions).await
     }
@@ -699,6 +717,57 @@ mod tests {
         let retry = requests.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(first, retry);
         assert_eq!(retry.1["m.relates_to"]["event_id"], "$active");
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn candidate_changes_reply_with_mentions_and_deduplicate() {
+        use crate::chain::tests::FakeChain;
+        use crate::models::SocietyEventId;
+
+        let (matrix, requests) = mock_matrix(vec![
+            (200, r#"{"event_id":"$root"}"#),
+            (200, r#"{"event_id":"$induction"}"#),
+            (200, r#"{"event_id":"$removal"}"#),
+        ]);
+        let mut chain = FakeChain::default();
+        chain.identities.insert("candidate".into(), "@candidate:test".into());
+        let society = Society::new(chain, OverrideStore::open(":memory:").unwrap());
+        let notifications = Notifications::new(
+            matrix,
+            "!room:test".into(),
+            society.notification_store(),
+        );
+        let induction = SocietyEvent::Inducted {
+            id: SocietyEventId {
+                block_hash: [1; 32],
+                event_index: 0,
+                kind: SocietyEventKind::Inducted,
+            },
+            block_number: 42,
+            address: "candidate".into(),
+        };
+        let removal = SocietyEvent::CandidateRemoved {
+            id: SocietyEventId {
+                block_hash: [1; 32],
+                event_index: 1,
+                kind: SocietyEventKind::CandidateRemoved,
+            },
+            block_number: 42,
+            address: "other".into(),
+        };
+        for event in [&induction, &removal, &induction, &removal] {
+            notifications.announce_event(&society, "!", event).await.unwrap();
+        }
+        requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let inducted = requests.recv_timeout(Duration::from_secs(5)).unwrap().1;
+        let removed = requests.recv_timeout(Duration::from_secs(5)).unwrap().1;
+        assert!(inducted["body"].as_str().unwrap().contains("Inducted"));
+        assert_eq!(inducted["m.mentions"]["user_ids"], serde_json::json!(["@candidate:test"]));
+        assert_eq!(inducted["m.relates_to"]["event_id"], "$root");
+        assert_eq!(inducted["m.relates_to"]["rel_type"], "m.thread");
+        assert!(removed["body"].as_str().unwrap().contains("removed without membership"));
+        assert_eq!(removed["m.relates_to"]["event_id"], "$root");
         assert!(requests.try_recv().is_err());
     }
 }

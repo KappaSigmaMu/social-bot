@@ -21,6 +21,16 @@ Weeks start Monday at 00:00 UTC. The root is the only top-level automatic post.
 Bid, unbid, candidate-vote, defender-vote, and period-transition announcements appear as thread replies.
 Command replies also stay in their originating thread.
 
+Only finalized blocks produce event announcements; unfinalized forks produce none.
+Every 60 seconds, the bot compares candidate and member storage at one finalized block.
+Disappearing candidates who become members produce induction replies; other disappearing candidates produce “removed without membership” replies.
+Removal alone cannot distinguish resignation, kicking, or dropping a rejected candidacy.
+The first poll establishes a baseline without announcing historical changes. Changes during downtime or entirely between polls can be missed.
+
+Matrix handles come from Kusama People identities, preferring `matrix` and falling back to the legacy `riot` field.
+Sub-accounts without their own identity use the parent's identity through `Identity.SuperOf`.
+Local address overrides still take precedence.
+
 Every 60 seconds, the bot checks chain-derived deadlines for defender PoI and rejected-candidate removal eligibility.
 It sends at most one reminder when a deadline falls within approximately 24 hours, never after that deadline.
 Candidate reminders require at least one rejection vote and at least twice as many rejections as approvals.
@@ -76,7 +86,8 @@ Optional:
 
 - `MATRIX_HOMESERVER`: defaults to `https://matrix.org`.
 - `MATRIX_USER_ID`: defaults to `@societybot:matrix.org`, but you should set this explicitly to the bot account that owns `MATRIX_TOKEN`.
-- `RPC_URL`: defaults to `wss://kusama-rpc.polkadot.io/`.
+- `RPC_URL`: Society RPC, defaults to `wss://asset-hub-kusama-rpc.n.dwellir.com`.
+- `PEOPLE_RPC_URL`: identity RPC, defaults to `wss://people-kusama-rpc.n.dwellir.com`. Independent of `--dev` and `--rpc-url`.
 - `DB_PATH`: defaults to `./society_overrides.db`.
 - `PREFIX`: defaults to `!`.
 - `RUST_LOG`: tracing filter, for example `info` or `element_bot=debug`.
@@ -101,7 +112,7 @@ Prerequisites:
 - The bot account's Matrix user ID, such as `@societybot:matrix.org`.
 - A dedicated Matrix test room.
 - The bot account invited to that room and already joined.
-- Outbound network access to the Matrix homeserver and `RPC_URL`.
+- Outbound network access to the Matrix homeserver, `RPC_URL`, and `PEOPLE_RPC_URL`.
 - A writable path for `DB_PATH`.
 
 Setup:

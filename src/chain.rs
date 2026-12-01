@@ -8,6 +8,7 @@ use crate::store::OverrideStore;
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +23,7 @@ use tracing::{error, info, warn};
 
 const KUSAMA_SS58_PREFIX: u16 = 2;
 const RPC_RETRY_DELAY: Duration = Duration::from_secs(5);
+const CANDIDATE_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 #[async_trait]
 pub trait ChainData: Send + Sync {
@@ -123,6 +125,16 @@ where
                 .await?;
         }
         Ok(candidates)
+    }
+
+    pub async fn get_candidate_addresses(&self) -> Result<Vec<String>> {
+        Ok(self
+            .chain
+            .candidates_raw()
+            .await?
+            .into_iter()
+            .map(|candidate| candidate.address_or_handle)
+            .collect())
     }
 
     pub async fn get_bids(&self) -> Result<Vec<Bid>> {
@@ -249,6 +261,8 @@ where
 pub struct SubxtKusama {
     rpc_url: String,
     api: Arc<RwLock<OnlineClient<PolkadotConfig>>>,
+    people_rpc_url: String,
+    people_api: Arc<RwLock<Option<OnlineClient<PolkadotConfig>>>>,
 }
 
 impl SubxtKusama {
@@ -270,17 +284,19 @@ impl SubxtKusama {
             .with_context(|| format!("initializing legacy RPC client for {url}"))
     }
 
-    pub async fn connect(url: &str) -> Result<Self> {
+    pub async fn connect(url: &str, people_url: &str) -> Result<Self> {
         let api = Self::connect_client(url).await?;
         Ok(Self {
             rpc_url: url.to_owned(),
             api: Arc::new(RwLock::new(api)),
+            people_rpc_url: people_url.to_owned(),
+            people_api: Arc::new(RwLock::new(None)),
         })
     }
 
-    pub async fn connect_with_retry(url: &str) -> Self {
+    pub async fn connect_with_retry(url: &str, people_url: &str) -> Self {
         loop {
-            match Self::connect(url).await {
+            match Self::connect(url, people_url).await {
                 Ok(client) => {
                     info!(rpc_url = url, "connected to blockchain RPC");
                     return client;
@@ -359,6 +375,50 @@ impl SubxtKusama {
         Ok(addresses)
     }
 
+    async fn candidate_snapshot(&self) -> Result<CandidateSnapshot> {
+        // Both maps must describe the same finalized block.
+        let at = self.client().await.at_current_block().await?;
+        Ok(CandidateSnapshot {
+            block_number: at.block_number(),
+            block_hash: at.block_hash().0,
+            candidates: account_keys_at(&at, "Candidates").await?,
+            members: account_keys_at(&at, "Members").await?,
+        })
+    }
+
+    pub async fn watch_candidate_changes<F, Fut>(&self, mut on_event: F) -> !
+    where
+        F: FnMut(SocietyEvent) -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
+        let mut previous = None;
+        let mut interval = tokio::time::interval(CANDIDATE_POLL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let snapshot = match self.candidate_snapshot().await {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    error!(?err, "candidate snapshot failed; retaining baseline and reconnecting");
+                    self.reconnect().await;
+                    continue;
+                }
+            };
+            for event in candidate_changes(previous.as_ref(), &snapshot) {
+                loop {
+                    match on_event(event.clone()).await {
+                        Ok(()) => break,
+                        Err(err) => {
+                            error!(?err, "candidate notification failed; retrying retained change");
+                            sleep(RPC_RETRY_DELAY).await;
+                        }
+                    }
+                }
+            }
+            previous = Some(snapshot);
+        }
+    }
+
     pub async fn watch_society_events<F, Fut>(&self, mut on_event: F) -> !
     where
         F: FnMut(SocietyEvent) -> Fut,
@@ -385,7 +445,7 @@ impl SubxtKusama {
         F: FnMut(SocietyEvent) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
-        let mut blocks = self.client().await.stream_best_blocks().await?;
+        let mut blocks = self.client().await.stream_blocks().await?;
         while let Some(block) = blocks.next().await {
             let block = block?;
             let block_number = block.number();
@@ -642,22 +702,101 @@ impl ChainData for SubxtKusama {
     }
 
     async fn identity_matrix_handle(&self, address: &str) -> Result<Option<String>> {
-        let value = match self.fetch_keyed("Identity", "IdentityOf", address).await {
-            Ok(value) => value,
-            Err(error) if is_missing_storage_metadata(&error, "Identity", "IdentityOf") => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        let Some(value) = value else {
-            return Ok(None);
-        };
-        let json = value_to_json(value)?;
-        Ok(find_riot_raw(&json))
+        let account = decode_account_id(address).ok_or_else(|| anyhow!("invalid SS58 address"))?;
+        let mut client = self.people_api.write().await;
+        if client.is_none() {
+            *client = Some(Self::connect_client(&self.people_rpc_url).await?);
+        }
+        let result = async {
+            let at = client.as_ref().unwrap().at_current_block().await?;
+            let at = &at;
+            resolve_identity(account, |entry, account| async move {
+                at.storage()
+                    .try_fetch(
+                        storage::<Vec<Value>, Value>("Identity", entry),
+                        vec![Value::from_bytes(account)],
+                    )
+                    .await?
+                    .map(|value| value.decode())
+                    .transpose()?
+                    .map(value_to_json)
+                    .transpose()
+            })
+            .await
+        }
+        .await;
+        if result.is_err() {
+            // A disconnected People client must not poison all subsequent lookups.
+            *client = None;
+        }
+        result
     }
 }
 
 type ChainBlock = subxt::client::OnlineClientAtBlock<PolkadotConfig>;
+
+struct CandidateSnapshot {
+    block_number: u64,
+    block_hash: [u8; 32],
+    candidates: BTreeSet<[u8; 32]>,
+    members: BTreeSet<[u8; 32]>,
+}
+
+async fn account_keys_at(at: &ChainBlock, entry: &str) -> Result<BTreeSet<[u8; 32]>> {
+    let storage_client = at.storage();
+    let mut iter = storage_client
+        .iter(storage::<Vec<Value>, Value>("Society", entry), Vec::<Value>::new())
+        .await?;
+    let mut accounts = BTreeSet::new();
+    while let Some(item) = iter.next().await {
+        let pair = item?;
+        accounts.insert(
+            account_from_key(pair.key_bytes())
+                .ok_or_else(|| anyhow!("malformed Society::{entry} account key"))?,
+        );
+    }
+    Ok(accounts)
+}
+
+fn candidate_changes(
+    previous: Option<&CandidateSnapshot>,
+    current: &CandidateSnapshot,
+) -> Vec<SocietyEvent> {
+    let Some(previous) = previous else {
+        return Vec::new();
+    };
+    previous
+        .candidates
+        .difference(&current.candidates)
+        .enumerate()
+        .map(|(index, account)| {
+            let inducted = current.members.contains(account);
+            let id = SocietyEventId {
+                block_hash: current.block_hash,
+                event_index: index as u32,
+                kind: if inducted {
+                    SocietyEventKind::Inducted
+                } else {
+                    SocietyEventKind::CandidateRemoved
+                },
+            };
+            let address = encode_account_id(account, KUSAMA_SS58_PREFIX);
+            if inducted {
+                SocietyEvent::Inducted {
+                    id,
+                    block_number: current.block_number,
+                    address,
+                }
+            } else {
+                SocietyEvent::CandidateRemoved {
+                    id,
+                    block_number: current.block_number,
+                    address,
+                }
+            }
+        })
+        .collect()
+}
 
 async fn fetch_at(at: &ChainBlock, pallet: &str, entry: &str) -> Result<Option<Value>> {
     Ok(at
@@ -1014,30 +1153,58 @@ fn collect_account_ids(value: &JsonValue, out: &mut Vec<[u8; 32]>) {
     }
 }
 
-fn find_riot_raw(value: &JsonValue) -> Option<String> {
-    match value {
-        JsonValue::Object(map) => {
-            if let Some(riot) = map.get("riot") {
-                return find_raw_string(riot);
-            }
-            map.values().find_map(find_riot_raw)
-        }
-        JsonValue::Array(items) => items.iter().find_map(find_riot_raw),
-        _ => None,
+async fn resolve_identity<F, Fut>(account: [u8; 32], mut fetch: F) -> Result<Option<String>>
+where
+    F: FnMut(&'static str, [u8; 32]) -> Fut,
+    Fut: Future<Output = Result<Option<JsonValue>>>,
+{
+    if let Some(identity) = fetch("IdentityOf", account).await? {
+        return Ok(identity_matrix_handle(&identity));
     }
+    let Some(super_of) = fetch("SuperOf", account).await? else {
+        return Ok(None);
+    };
+    let parent = super_of
+        .as_array()
+        .and_then(|fields| fields.first())
+        .and_then(decode_account)
+        .ok_or_else(|| anyhow!("invalid Identity::SuperOf parent account"))?;
+    Ok(fetch("IdentityOf", parent)
+        .await?
+        .as_ref()
+        .and_then(identity_matrix_handle))
 }
 
-fn find_raw_string(value: &JsonValue) -> Option<String> {
-    match value {
-        JsonValue::Object(map) => map
-            .get("Raw")
-            .and_then(JsonValue::as_str)
-            .map(ToOwned::to_owned)
-            .or_else(|| map.values().find_map(find_raw_string)),
-        JsonValue::String(text) => Some(text.to_owned()),
-        JsonValue::Array(items) => items.iter().find_map(find_raw_string),
-        _ => None,
+fn identity_matrix_handle(value: &JsonValue) -> Option<String> {
+    fn field<'a>(value: &'a JsonValue, name: &str) -> Option<&'a JsonValue> {
+        match value {
+            JsonValue::Object(map) => map
+                .get(name)
+                .or_else(|| map.values().find_map(|value| field(value, name))),
+            JsonValue::Array(items) => items.iter().find_map(|value| field(value, name)),
+            _ => None,
+        }
     }
+
+    ["matrix", "riot"].into_iter().find_map(|name| {
+        let handle = identity_raw_string(field(value, name)?)?;
+        is_valid_matrix_handle(&handle).then_some(handle)
+    })
+}
+
+fn identity_raw_string(value: &JsonValue) -> Option<String> {
+    // scale-value serializes Data::RawN([u8; N]) as a named variant.
+    let name = value.get("name")?.as_str()?;
+    let length: usize = name.strip_prefix("Raw")?.parse().ok()?;
+    let bytes = value.get("values")?.as_array()?.first()?.as_array()?;
+    if length > 32 || bytes.len() != length {
+        return None;
+    }
+    let bytes = bytes
+        .iter()
+        .map(|byte| u8::try_from(byte.as_u64()?).ok())
+        .collect::<Option<Vec<_>>>()?;
+    String::from_utf8(bytes).ok()
 }
 
 #[cfg(test)]
@@ -1275,7 +1442,7 @@ pub mod tests {
                 {"bid": "1234567890123"},
                 {"tally": {"approvals": 4, "rejections": "2"}},
                 {"who": account},
-                {"identity": {"info": {"riot": {"Raw": "@riot:matrix.org"}}}}
+                {"identity": {"info": {"riot": raw_identity("@riot:matrix.org")}}}
             ]
         });
 
@@ -1283,7 +1450,7 @@ pub mod tests {
         assert_eq!(find_u64_by_key(&json, "approvals"), Some(4));
         assert_eq!(find_u64_by_key(&json, "rejections"), Some(2));
         assert_eq!(find_account_ids(&json), vec![account]);
-        assert_eq!(find_riot_raw(&json).as_deref(), Some("@riot:matrix.org"));
+        assert_eq!(identity_matrix_handle(&json).as_deref(), Some("@riot:matrix.org"));
         assert_eq!(find_u128_by_key(&json, "missing"), None);
     }
 
@@ -1353,6 +1520,138 @@ pub mod tests {
             "Identity",
             "IdentityOf"
         ));
+    }
+
+    fn raw_identity(text: &str) -> JsonValue {
+        value_to_json(Value::unnamed_variant(
+            format!("Raw{}", text.len()),
+            [Value::from_bytes(text.as_bytes())],
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn identity_prefers_matrix_and_falls_back_to_riot() {
+        let mut info = serde_json::json!({
+            "matrix": raw_identity("@matrix:example.org"),
+            "riot": raw_identity("@riot:example.org"),
+        });
+        assert_eq!(identity_matrix_handle(&info).as_deref(), Some("@matrix:example.org"));
+        for unavailable in [
+            serde_json::json!({"name": "None", "values": []}),
+            serde_json::json!({"name": "BlakeTwo256", "values": [vec![0; 32]]}),
+            raw_identity(""),
+            raw_identity("not a Matrix ID"),
+            serde_json::json!({"name": "Raw1", "values": [[255]]}),
+        ] {
+            info["matrix"] = unavailable;
+            assert_eq!(identity_matrix_handle(&info).as_deref(), Some("@riot:example.org"));
+        }
+        info.as_object_mut().unwrap().remove("matrix");
+        assert_eq!(identity_matrix_handle(&info).as_deref(), Some("@riot:example.org"));
+        info.as_object_mut().unwrap().remove("riot");
+        assert_eq!(identity_matrix_handle(&info), None);
+    }
+
+    fn snapshot(candidates: &[u8], members: &[u8]) -> CandidateSnapshot {
+        CandidateSnapshot {
+            block_number: 42,
+            block_hash: [9; 32],
+            candidates: candidates.iter().map(|&id| [id; 32]).collect(),
+            members: members.iter().map(|&id| [id; 32]).collect(),
+        }
+    }
+
+    #[test]
+    fn candidate_diff_distinguishes_claims_and_removals() {
+        let previous = snapshot(&[1, 2, 3, 4], &[9]);
+        let current = snapshot(&[3, 5], &[1, 4, 9]);
+        let changes = candidate_changes(Some(&previous), &current);
+        assert_eq!(changes.len(), 3);
+        for (event, account, kind) in [
+            (&changes[0], 1, SocietyEventKind::Inducted),
+            (&changes[1], 2, SocietyEventKind::CandidateRemoved),
+            (&changes[2], 4, SocietyEventKind::Inducted),
+        ] {
+            assert_eq!(event.id().kind, kind);
+            assert_eq!(event.id().block_hash, current.block_hash);
+            match event {
+                SocietyEvent::Inducted { address, block_number, .. }
+                | SocietyEvent::CandidateRemoved { address, block_number, .. } => {
+                    assert_eq!(address, &encode_account_id(&[account; 32], KUSAMA_SS58_PREFIX));
+                    assert_eq!(*block_number, 42);
+                }
+                _ => panic!("unexpected event"),
+            }
+        }
+        assert_ne!(changes[0].id(), changes[2].id());
+        assert_eq!(changes, candidate_changes(Some(&previous), &current));
+        assert!(candidate_changes(Some(&current), &current).is_empty());
+    }
+
+    #[test]
+    fn candidate_diff_ignores_startup_new_candidates_and_existing_members() {
+        let previous = snapshot(&[], &[9]);
+        let current = snapshot(&[1], &[8, 9]);
+        assert!(candidate_changes(None, &current).is_empty());
+        assert!(candidate_changes(Some(&previous), &current).is_empty());
+        assert!(candidate_changes(Some(&current), &current).is_empty());
+    }
+
+    #[tokio::test]
+    async fn sub_account_resolves_parent_matrix_then_legacy_riot() {
+        let child = [1; 32];
+        let parent = [2; 32];
+        for field in ["matrix", "riot"] {
+            let parent_identity = serde_json::json!({
+                "info": {field: raw_identity("@parent:example.org")}
+            });
+            let storage = HashMap::from([
+                (("SuperOf", child), serde_json::json!([[parent], raw_identity("@decoy:example.org")])),
+                (("IdentityOf", parent), parent_identity),
+            ]);
+            let handle = resolve_identity(child, |entry, account| {
+                std::future::ready(Ok(storage.get(&(entry, account)).cloned()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(handle.as_deref(), Some("@parent:example.org"));
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_identity_takes_precedence_over_parent() {
+        let child = [1; 32];
+        let parent = [2; 32];
+        let storage = HashMap::from([
+            (("IdentityOf", child), serde_json::json!({"info": {"matrix": raw_identity("@child:example.org")}})),
+            (("SuperOf", child), serde_json::json!([[parent], raw_identity("child")])),
+            (("IdentityOf", parent), serde_json::json!({"info": {"matrix": raw_identity("@parent:example.org")}})),
+        ]);
+        let handle = resolve_identity(child, |entry, account| {
+            std::future::ready(Ok(storage.get(&(entry, account)).cloned()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(handle.as_deref(), Some("@child:example.org"));
+    }
+
+    #[tokio::test]
+    async fn missing_identities_do_not_invent_a_handle() {
+        assert_eq!(
+            resolve_identity([1; 32], |_, _| std::future::ready(Ok(None)))
+                .await
+                .unwrap(),
+            None
+        );
+        let parent_account = [2; 32];
+        let parent = serde_json::json!([[parent_account], raw_identity("@not-a-handle:example.org")]);
+        let handle = resolve_identity([1; 32], |entry, _| {
+            std::future::ready(Ok((entry == "SuperOf").then(|| parent.clone())))
+        })
+        .await
+        .unwrap();
+        assert_eq!(handle, None);
     }
 }
 

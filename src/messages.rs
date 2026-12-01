@@ -182,7 +182,7 @@ pub fn weekly_thread_message(week_start_unix: u64, prefix: &str) -> String {
         "**Weekly Society updates**\n\
          Week starting Monday 00:00 UTC (Unix timestamp {week_start_unix}).\n\
          This thread contains automatic bids, withdrawn bids, candidate and defender votes, \
-         period updates, proof-of-individuality (PoI) reminders, and candidate deadline reminders.\n\
+         inductions, candidate removals, period updates, proof-of-individuality (PoI) reminders, and candidate deadline reminders.\n\
          Current defender: after completing PoI, send `{prefix}poi` in this week's thread \
          from your linked Matrix account to self-report completion for the current challenge cycle.\n\
          This stops your PoI reminder for that cycle; the bot does not verify PoI or wallet ownership."
@@ -214,6 +214,17 @@ pub fn defender_vote_message(
              · Voter: `{voter}`\n· Defender: unknown at this block\n· Vote: {direction}\n"
         ),
     }
+}
+
+pub fn induction_message(block: u64, account: &str) -> String {
+    format!("**Inducted** (observed at finalized block {block})\n· `{account}` joined the Society.\n")
+}
+
+pub fn candidate_removed_message(block: u64, account: &str) -> String {
+    format!(
+        "**Candidate removed without membership** (observed at finalized block {block})\n\
+         · `{account}` is no longer a candidate or member. This can follow resignation, kicking, or dropping a rejected candidacy.\n"
+    )
 }
 
 pub fn defender_poi_reminder_message(account: &str) -> String {

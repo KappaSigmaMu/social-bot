@@ -13,7 +13,7 @@ Push to main → GitHub Actions → ghcr.io/kappasigmamu/element-bot:latest
 - A DigitalOcean droplet (1 vCPU / 1 GB RAM is enough)
 - Ubuntu 24.04 LTS or Debian 12
 - A Matrix bot account with access token, invited and joined to the target room
-- Outbound HTTPS to the Matrix homeserver and WSS to `RPC_URL`
+- Outbound HTTPS to the Matrix homeserver and WSS to `RPC_URL` and `PEOPLE_RPC_URL`
 - GitHub Actions has run at least once on `main` so the image exists in GHCR
 
 ## One-time droplet bootstrap
@@ -76,7 +76,8 @@ MATRIX_ROOM=!your-room:matrix.org
 MATRIX_TOKEN=...
 MATRIX_USER_ID=@yourbot:matrix.org
 MATRIX_HOMESERVER=https://matrix.org
-RPC_URL=wss://kusama-rpc.polkadot.io/
+RPC_URL=wss://asset-hub-kusama-rpc.n.dwellir.com
+PEOPLE_RPC_URL=wss://people-kusama-rpc.n.dwellir.com
 DB_PATH=/data/society_overrides.db
 PREFIX=!
 RUST_LOG=info
