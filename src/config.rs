@@ -11,6 +11,7 @@ pub struct Config {
     pub db_path: String,
     pub prefix: String,
     pub sample_mode: bool,
+    pub limits: crate::ratelimit::Limits,
 }
 
 impl Config {
@@ -65,6 +66,7 @@ impl Config {
             db_path: env::var("DB_PATH").unwrap_or_else(|_| "./society_overrides.db".to_owned()),
             prefix: env::var("PREFIX").unwrap_or_else(|_| "!".to_owned()),
             sample_mode,
+            limits: crate::ratelimit::Limits::from_env()?,
         })
     }
 }

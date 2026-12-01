@@ -52,6 +52,25 @@ For known accounts, the media sender must match the resolved Matrix ID.
 Manual attribution does not verify wallet ownership. The bot records posts; it does not judge the ink.
 Plain `!poi`, edits, redacted messages, files, and posts outside the current thread do not count.
 
+### Talk to the bot in a direct message
+
+Invite the bot to a direct chat; it joins and answers the status, account, skeptic, and address-link commands there.
+DMs suit the `!set_address` signature flow. Proof of ink stays in the Society room thread; in a DM, `!poi` and media get a pointer there.
+The bot declines invites to public rooms. It leaves private rooms with more than two members and DMs the other person has left.
+It ignores its own messages, non-text events, plain chat, and commands longer than `DM_MAX_MESSAGE_LEN`.
+
+The bot has no end-to-end encryption, and Element encrypts new DMs by default.
+In an encrypted room it posts one plaintext notice: it can't read the messages there.
+To use DMs, create a room with encryption off (Element: **+** → **New room**, switch off encryption) and invite the bot.
+Encryption cannot be turned off in an existing room.
+
+### Rate limits
+
+Commands and PoI media in the Society room and in DMs pass three token buckets: per room, per sender, and global.
+All three must hold a token. Over-limit commands are dropped. Each sender gets at most one "slow down" reply per notice window.
+Invites pass a per-inviter bucket and a global bucket. Invites over the limit, or beyond `DM_MAX_ROOMS` joined DM rooms, are declined.
+Limiter state is in memory and resets on restart. Idle entries are pruned.
+
 ### Keep the database across restarts
 
 `DB_PATH` stores signed links, pending challenges, historical overrides, thread roots, notification deduplication, and PoI media records.
@@ -91,6 +110,14 @@ Optional:
 - `DB_PATH`: defaults to `./society_overrides.db`.
 - `PREFIX`: defaults to `!`.
 - `RUST_LOG`: tracing filter, for example `info` or `element_bot=debug`.
+- `RATE_LIMIT_ROOM_BURST` / `RATE_LIMIT_ROOM_REFILL_SECS`: commands per room; defaults to 10, plus one every 3 seconds.
+- `RATE_LIMIT_SENDER_BURST` / `RATE_LIMIT_SENDER_REFILL_SECS`: commands per Matrix user across all rooms; defaults to 5, plus one every 6 seconds.
+- `RATE_LIMIT_GLOBAL_BURST` / `RATE_LIMIT_GLOBAL_REFILL_SECS`: commands across everything; defaults to 30, plus one per second.
+- `RATE_LIMIT_INVITE_SENDER_BURST` / `RATE_LIMIT_INVITE_SENDER_REFILL_SECS`: invites per inviter; defaults to 2, plus one every 20 minutes.
+- `RATE_LIMIT_INVITE_GLOBAL_BURST` / `RATE_LIMIT_INVITE_GLOBAL_REFILL_SECS`: invites overall; defaults to 10, plus one every 3 minutes.
+- `RATE_LIMIT_NOTICE_WINDOW_SECS`: minimum gap between "slow down" replies to one sender; defaults to 60.
+- `DM_MAX_ROOMS`: maximum joined DM rooms; defaults to 500.
+- `DM_MAX_MESSAGE_LEN`: longest command accepted, in bytes; defaults to 1000.
 
 ## Production deployment
 

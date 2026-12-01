@@ -2,8 +2,9 @@ use anyhow::Result;
 use element_bot::chain::{Society, SubxtKusama};
 use element_bot::config::Config;
 use element_bot::logging;
-use element_bot::matrix::MatrixClient;
+use element_bot::matrix::{Dm, MatrixClient};
 use element_bot::notifications::Notifications;
+use element_bot::ratelimit::SystemClock;
 use element_bot::store::OverrideStore;
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ async fn main() -> Result<()> {
     let matrix = MatrixClient::new(
         &config.matrix_homeserver,
         config.matrix_token,
-        config.matrix_user_id,
+        config.matrix_user_id.clone(),
     )?;
     let room_id = matrix.resolve_room_id(&config.matrix_room).await?;
 
@@ -75,7 +76,8 @@ async fn main() -> Result<()> {
             .await;
     });
 
+    let dm = Dm::new(config.limits, config.matrix_user_id, room_id.clone(), Arc::new(SystemClock));
     matrix
-        .run(&room_id, &config.prefix, society, notifications)
+        .run(&room_id, &config.prefix, society, notifications, dm)
         .await
 }
