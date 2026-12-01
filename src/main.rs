@@ -19,6 +19,10 @@ async fn main() -> Result<()> {
         config.matrix_user_id.clone(),
     )?;
     let room_id = matrix.resolve_room_id(&config.matrix_room).await?;
+    let mut protected_rooms = std::collections::HashSet::new();
+    for room in &config.protected_rooms {
+        protected_rooms.insert(matrix.resolve_room_id(room).await?);
+    }
 
     if config.sample_mode {
         matrix
@@ -84,7 +88,7 @@ async fn main() -> Result<()> {
             .await;
     });
 
-    let dm = Dm::new(config.limits, config.matrix_user_id, room_id.clone(), Arc::new(SystemClock));
+    let dm = Dm::new(config.limits, config.matrix_user_id, room_id.clone(), protected_rooms, Arc::new(SystemClock));
     matrix
         .run(&room_id, &config.prefix, society, notifications, dm)
         .await

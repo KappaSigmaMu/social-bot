@@ -379,6 +379,7 @@ impl MatrixClient {
                 Ok(sync) => {
                     let initial = since.is_none();
                     since = Some(sync.next_batch);
+                    dm.update_direct_rooms(&sync.account_data);
                     self.process_dm_sync(&mut dm, &sync.rooms, initial, prefix, society.as_ref()).await;
                     if initial {
                         continue;
@@ -683,6 +684,8 @@ struct SyncResponse {
     next_batch: String,
     #[serde(default)]
     rooms: Rooms,
+    #[serde(default)]
+    account_data: dm::StateEvents,
 }
 
 #[derive(Debug, Deserialize)]
@@ -741,6 +744,7 @@ struct RoomEvent {
 struct MessageContent {
     msgtype: Option<String>,
     membership: Option<String>,
+    is_direct: Option<bool>,
     url: Option<String>,
     body: Option<String>,
     #[serde(rename = "m.relates_to")]

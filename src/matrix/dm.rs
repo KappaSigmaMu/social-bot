@@ -72,6 +72,8 @@ pub struct Dm {
     limits: Limits,
     user_id: String,
     main_room: String,
+    protected_rooms: HashSet<String>,
+    direct_rooms: HashSet<String>,
     messages: RateLimiter,
     invites: RateLimiter,
     rooms: HashMap<String, DmRoom>,
@@ -79,10 +81,25 @@ pub struct Dm {
 }
 
 impl Dm {
-    pub fn new(limits: Limits, user_id: String, main_room: String, clock: Arc<dyn Clock>) -> Self {
+    pub fn new(limits: Limits, user_id: String, main_room: String, mut protected_rooms: HashSet<String>, clock: Arc<dyn Clock>) -> Self {
         let messages = RateLimiter::new(Some(limits.room), limits.sender, limits.global, limits.notice_window, clock.clone());
         let invites = RateLimiter::new(None, limits.invite_sender, limits.invite_global, limits.notice_window, clock);
-        Self { limits, user_id, main_room, messages, invites, rooms: HashMap::new(), pending_joins: HashSet::new() }
+        protected_rooms.insert(main_room.clone());
+        Self { limits, user_id, main_room, protected_rooms, direct_rooms: HashSet::new(), messages, invites, rooms: HashMap::new(), pending_joins: HashSet::new() }
+    }
+
+    pub(super) fn update_direct_rooms(&mut self, account_data: &StateEvents) {
+        for event in &account_data.events {
+            if event.event_type == "m.direct" {
+                self.direct_rooms = event.content.as_object().into_iter()
+                    .flat_map(|users| users.values())
+                    .filter_map(serde_json::Value::as_array)
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+            }
+        }
     }
 
     /// Gate for main-room events: only commands and PoI media spend tokens.
@@ -131,11 +148,22 @@ impl Dm {
             }
         }
         for (room_id, joined) in &rooms.join {
-            if *room_id == self.main_room {
+            if self.protected_rooms.contains(room_id) {
                 continue;
             }
-            self.pending_joins.remove(room_id);
+            let pending = self.pending_joins.remove(room_id);
             if !self.rooms.contains_key(room_id) {
+                let direct_membership = joined.state.events.iter().any(|event| {
+                    event.event_type == "m.room.member" && event.state_key == self.user_id
+                        && event.content.get("is_direct").and_then(serde_json::Value::as_bool) == Some(true)
+                }) || joined.timeline.events.iter().any(|event| {
+                    event.event_type == "m.room.member" && event.state_key.as_deref() == Some(&self.user_id)
+                        && event.content.is_direct == Some(true)
+                });
+                let small = joined.summary.joined.is_some_and(|members| members + joined.summary.invited.unwrap_or(0) <= 2);
+                if !pending && !(small && (direct_membership || self.direct_rooms.contains(room_id))) {
+                    continue;
+                }
                 self.rooms.insert(room_id.clone(), DmRoom::default());
             }
             if self.plan_room_state(room_id, joined, initial, prefix, &mut actions) || initial {
@@ -159,6 +187,9 @@ impl Dm {
         }
         if room_id == self.main_room {
             return Some(Action::Join(room_id.to_owned()));
+        }
+        if self.protected_rooms.contains(room_id) {
+            return None;
         }
         let events = &invite.invite_state.events;
         let membership = events
@@ -236,6 +267,9 @@ impl Dm {
         if encryption_sender.is_some() {
             room.encrypted = true;
             room.noticed |= initial;
+        }
+        if room.joined.is_none() {
+            return true;
         }
         if let Some(sender) = encryption_sender.filter(|_| !initial) {
             self.plan_encryption_notice(room_id, sender, prefix, actions);
@@ -382,7 +416,7 @@ mod tests {
 
     fn dm_with(limits: Limits) -> (Dm, Arc<ManualClock>) {
         let clock = ManualClock::new();
-        (Dm::new(limits, BOT.into(), MAIN.into(), clock.clone()), clock)
+        (Dm::new(limits, BOT.into(), MAIN.into(), HashSet::new(), clock.clone()), clock)
     }
 
     fn dm() -> Dm {
@@ -404,7 +438,11 @@ mod tests {
         ]}}}})
     }
 
-    fn joined(room: &str, state: Value, timeline: Value) -> Value {
+    fn joined(room: &str, mut state: Value, timeline: Value) -> Value {
+        state.as_array_mut().unwrap().push(json!({
+            "type": "m.room.member", "state_key": BOT, "sender": BOT,
+            "content": {"membership": "join", "is_direct": true},
+        }));
         json!({"join": {room: {
             "summary": {"m.joined_member_count": 2, "m.invited_member_count": 0},
             "state": {"events": state},
@@ -448,6 +486,8 @@ mod tests {
     async fn leaves_group_rooms_after_joining_and_rooms_the_user_left() {
         let mut dm = dm();
         let society = society();
+        assert_eq!(dm.plan(&rooms(invite("!private:test", ALICE, true, "invite")), false, "!", &society).await,
+            [Action::Join("!private:test".into())]);
         let mut group = joined("!private:test", json!([]), json!([]));
         group["join"]["!private:test"]["summary"]["m.joined_member_count"] = json!(3);
         assert_eq!(dm.plan(&rooms(group), false, "!", &society).await, [Action::Leave("!private:test".into())]);
@@ -456,6 +496,52 @@ mod tests {
         let left = json!([{"type": "m.room.member", "state_key": ALICE, "sender": ALICE, "content": {"membership": "leave"}},
             text("$late", ALICE, "!ping")]);
         assert_eq!(messages(&mut dm, &society, "!dm:test", left).await, [Action::Leave("!dm:test".into())]);
+    }
+
+    #[tokio::test]
+    async fn startup_preserves_groups_and_protected_rooms_but_leaves_stale_dms() {
+        let mut dm = dm();
+        let society = society();
+        let lounge = "!BUmiAAnAYSRGarqwOt:matrix.parity.io";
+        let protected = "!protected:test";
+        dm.protected_rooms.insert(protected.into());
+        let mut sync = joined(lounge, json!([]), json!([]));
+        sync["join"][lounge]["state"]["events"] = json!([]);
+        sync["join"][lounge]["summary"]["m.joined_member_count"] = json!(100);
+        for room in [MAIN, protected, "!real-dm:test", "!stale-dm:test", "!unmarked:test"] {
+            sync["join"][room] = joined(room, json!([]), json!([]))["join"][room].take();
+        }
+        for room in [MAIN, protected, "!stale-dm:test"] {
+            sync["join"][room]["summary"]["m.joined_member_count"] = json!(1);
+        }
+        sync["join"]["!unmarked:test"]["state"]["events"] = json!([]);
+        let actions = dm.plan(&rooms(sync), true, "!", &society).await;
+        assert_eq!(actions, [Action::Leave("!stale-dm:test".into())]);
+        let actions = messages(&mut dm, &society, "!real-dm:test", json!([text("$ping", ALICE, "!ping")])).await;
+        assert!(sent(&actions)[0].starts_with("Pong"));
+        let mut unmarked = joined("!unmarked:test", json!([]), json!([text("$ignored", ALICE, "!ping")]));
+        unmarked["join"]["!unmarked:test"]["state"]["events"] = json!([]);
+        assert!(dm.plan(&rooms(unmarked), false, "!", &society).await.is_empty());
+        let left = json!([{"type": "m.room.member", "state_key": ALICE, "sender": ALICE, "content": {"membership": "leave"}}]);
+        assert!(messages(&mut dm, &society, MAIN, left.clone()).await.is_empty());
+        assert!(messages(&mut dm, &society, protected, left).await.is_empty());
+        assert!(dm.plan(&rooms(invite(protected, ALICE, false, "public")), false, "!", &society).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn account_data_marks_direct_rooms_without_adopting_other_rooms() {
+        let mut dm = dm();
+        let society = society();
+        let sync: super::super::SyncResponse = serde_json::from_value(json!({
+            "next_batch": "s1",
+            "account_data": {"events": [{"type": "m.direct", "content": {ALICE: ["!direct:test"]}}]},
+        })).unwrap();
+        dm.update_direct_rooms(&sync.account_data);
+        let mut direct = joined("!direct:test", json!([]), json!([]));
+        direct["join"]["!direct:test"]["state"]["events"] = json!([]);
+        assert!(dm.plan(&rooms(direct), true, "!", &society).await.is_empty());
+        let actions = messages(&mut dm, &society, "!direct:test", json!([text("$ping", ALICE, "!ping")])).await;
+        assert!(sent(&actions)[0].starts_with("Pong"));
     }
 
     #[tokio::test]

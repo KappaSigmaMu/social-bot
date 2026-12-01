@@ -4,6 +4,7 @@ use std::env;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub matrix_room: String,
+    pub protected_rooms: Vec<String>,
     pub matrix_token: String,
     pub matrix_homeserver: String,
     pub matrix_user_id: String,
@@ -51,6 +52,13 @@ impl Config {
 
         Ok(Self {
             matrix_room: required("MATRIX_ROOM")?,
+            protected_rooms: env::var("PROTECTED_ROOMS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|room| !room.is_empty())
+                .map(str::to_owned)
+                .collect(),
             matrix_token: required("MATRIX_TOKEN")?,
             matrix_homeserver: env::var("MATRIX_HOMESERVER")
                 .unwrap_or_else(|_| "https://matrix.org".to_owned()),
@@ -131,6 +139,7 @@ mod tests {
         set_env("PEOPLE_RPC_URL", "ws://people:8000");
         set_env("DB_PATH", "/tmp/society.db");
         set_env("PREFIX", "?");
+        set_env("PROTECTED_ROOMS", "!lounge:example.org, #community:example.org");
 
         let config = Config::from_process_env().unwrap();
         assert_eq!(config.matrix_homeserver, "http://matrix:8008");
@@ -139,6 +148,7 @@ mod tests {
         assert_eq!(config.people_rpc_url, "ws://people:8000");
         assert_eq!(config.db_path, "/tmp/society.db");
         assert_eq!(config.prefix, "?");
+        assert_eq!(config.protected_rooms, ["!lounge:example.org", "#community:example.org"]);
         assert!(!config.sample_mode);
 
         clear_env();
@@ -232,6 +242,7 @@ mod tests {
         for name in [
             "MATRIX_ROOM",
             "MATRIX_TOKEN",
+            "PROTECTED_ROOMS",
             "MATRIX_HOMESERVER",
             "MATRIX_USER_ID",
             "RPC_URL",

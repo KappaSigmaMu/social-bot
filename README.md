@@ -77,7 +77,9 @@ Plain `!poi`, edits, redacted messages, files, and posts outside the current thr
 
 Invite the bot to a direct chat; it joins and answers the status, account, skeptic, and address-link commands there.
 DMs suit the `!set_address` signature flow. Proof of ink stays in the Society room thread; in a DM, `!poi` and media get a pointer there.
-The bot declines invites to public rooms. It leaves private rooms with more than two members and DMs the other person has left.
+The bot declines invites to public rooms. It leaves tracked DMs when they grow beyond two members or the other person leaves.
+Existing rooms are adopted only when marked direct by membership or `m.direct` account data, with at most two members.
+The configured Society room and `PROTECTED_ROOMS` are never handled as DMs or automatically left.
 It ignores its own messages, non-text events, plain chat, and commands longer than `DM_MAX_MESSAGE_LEN`.
 
 The bot has no end-to-end encryption, and Element encrypts new DMs by default.
@@ -128,6 +130,7 @@ Optional:
 
 - `MATRIX_HOMESERVER`: defaults to `https://matrix.org`.
 - `MATRIX_USER_ID`: defaults to `@societybot:matrix.org`, but you should set this explicitly to the bot account that owns `MATRIX_TOKEN`.
+- `PROTECTED_ROOMS`: comma-separated room IDs or aliases excluded from DM handling, in addition to `MATRIX_ROOM`. Set this to other community rooms joined by the bot, such as the Cyborg Lounge, when testing elsewhere.
 - `RPC_URL`: Society RPC, defaults to `wss://asset-hub-kusama-rpc.n.dwellir.com`.
 - `PEOPLE_RPC_URL`: identity RPC, defaults to `wss://people-kusama-rpc.n.dwellir.com`. Independent of `--dev` and `--rpc-url`.
 - `DB_PATH`: defaults to `./society_overrides.db`.
