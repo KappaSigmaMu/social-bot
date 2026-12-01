@@ -271,10 +271,10 @@ pub fn challenge_thread_message(cycle: u64, prefix: &str) -> String {
         "**Society challenge rotation {cycle}**\n\
          Updates for this challenge round belong in this thread until the next rotation.\n\
          This thread contains automatic bids, withdrawn bids, candidate and defender votes, \
-         inductions, candidate removals, period updates, proof-of-individuality (PoI) reminders, and candidate deadline reminders.\n\
-         Current defender: after completing PoI, send `{prefix}poi` in this rotation's thread \
-         from your linked Matrix account to self-report completion for the current challenge cycle.\n\
-         This stops your PoI reminder for that cycle; the bot does not verify PoI or wallet ownership."
+         inductions, candidate removals, period updates, proof of ink (PoI) reminders, and candidate deadline reminders.\n\
+         Defenders and candidates: post an image or video of your ink in this thread from your linked Matrix account.\n\
+         For an account without a known Matrix handle, reply to its media with `{prefix}poi <address>`.\n\
+         The bot records media posts; it does not judge the ink or verify manually attributed media ownership."
     )
 }
 
@@ -320,10 +320,13 @@ pub fn defender_poi_reminder_message(account: &str) -> String {
     format!(
         "**PoI reminder**\n\
          `{account}`: your challenge deadline is within approximately 24 hours. \
-         Complete your proof of individuality before the challenge ends. \
-         If already complete, self-report it in this thread using the command in the rotation root. \
-         The bot does not verify PoI."
+         Post an image or video of your proof of ink in this thread from your linked Matrix account. \
+         For an account without a known handle, reply to the media with the PoI command in the root."
     )
+}
+
+pub fn candidate_poi_reminder_message(account: &str) -> String {
+    format!("**Candidate PoI reminder**\n`{account}`: post an image or video of your proof of ink in this thread before claiming membership. Approval votes alone do not count as PoI.")
 }
 
 pub fn candidate_expiry_reminder_message(account: &str) -> String {
@@ -394,17 +397,15 @@ mod tests {
     use crate::models::{MemberState, Tally};
 
     #[test]
-    fn challenge_root_explains_scope_and_prefixed_self_report() {
+    fn challenge_root_explains_scope_and_prefixed_media_attribution() {
         let message = challenge_thread_message(7, "/society ");
         assert!(message.contains("challenge rotation 7"));
         assert!(message.contains("candidate and defender votes"));
         assert!(message.contains("candidate deadline reminders"));
-        assert!(message.contains("`/society poi`"));
-        assert!(message.contains("this rotation's thread"));
+        assert!(message.contains("`/society poi <address>`"));
         assert!(message.contains("linked Matrix account"));
-        assert!(message.contains("current challenge cycle"));
-        assert!(message.contains("self-report"));
-        assert!(message.contains("does not verify PoI or wallet ownership"));
+        assert!(message.contains("image or video"));
+        assert!(message.contains("does not judge the ink or verify manually attributed media ownership"));
         assert!(!message.contains("!poi"));
     }
 
@@ -447,10 +448,10 @@ mod tests {
     fn poi_reminder_explains_action_without_claiming_verification() {
         let message = defender_poi_reminder_message("@defender:example.org");
         assert!(message.contains("`@defender:example.org`"));
-        assert!(message.contains("Complete your proof of individuality"));
-        assert!(message.contains("self-report"));
-        assert!(message.contains("command in the rotation root"));
-        assert!(message.contains("does not verify PoI"));
+        assert!(message.contains("proof of ink"));
+        assert!(message.contains("image or video"));
+        assert!(message.contains("PoI command in the root"));
+        assert!(!message.contains("self-report"));
     }
 
     #[test]
