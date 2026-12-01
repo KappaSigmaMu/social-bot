@@ -5,7 +5,7 @@ use super::{MatrixClient, RoomEvent, Rooms, url_escape};
 use crate::chain::{ChainData, Society};
 use crate::commands::handle_command;
 use crate::ratelimit::{Clock, Limits, RateLimiter, Verdict};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -78,6 +78,7 @@ pub struct Dm {
     invites: RateLimiter,
     rooms: HashMap<String, DmRoom>,
     pending_joins: HashSet<String>,
+    pending_direct: HashMap<String, String>,
 }
 
 impl Dm {
@@ -85,7 +86,7 @@ impl Dm {
         let messages = RateLimiter::new(Some(limits.room), limits.sender, limits.global, limits.notice_window, clock.clone());
         let invites = RateLimiter::new(None, limits.invite_sender, limits.invite_global, limits.notice_window, clock);
         protected_rooms.insert(main_room.clone());
-        Self { limits, user_id, main_room, protected_rooms, direct_rooms: HashSet::new(), messages, invites, rooms: HashMap::new(), pending_joins: HashSet::new() }
+        Self { limits, user_id, main_room, protected_rooms, direct_rooms: HashSet::new(), messages, invites, rooms: HashMap::new(), pending_joins: HashSet::new(), pending_direct: HashMap::new() }
     }
 
     pub(super) fn update_direct_rooms(&mut self, account_data: &StateEvents) {
@@ -141,6 +142,7 @@ impl Dm {
         for room_id in rooms.leave.keys() {
             self.rooms.remove(room_id);
             self.pending_joins.remove(room_id);
+            self.pending_direct.remove(room_id);
         }
         for (room_id, invite) in &rooms.invite {
             if let Some(action) = self.plan_invite(room_id, invite) {
@@ -358,8 +360,47 @@ impl MatrixClient {
                 if let Action::Join(room_id) = &action {
                     dm.join_failed(room_id);
                 }
+            } else if let Action::Join(room_id) = &action {
+                if !dm.protected_rooms.contains(room_id) {
+                    let inviter = rooms.invite[room_id].invite_state.events.iter()
+                        .find(|event| event.event_type == "m.room.member" && event.state_key == self.user_id)
+                        .expect("accepted invitation has bot membership");
+                    dm.pending_direct.insert(room_id.clone(), inviter.sender.clone());
+                }
+            } else if let Action::Leave(room_id) = &action {
+                dm.pending_direct.remove(room_id);
             }
         }
+        if !dm.pending_direct.is_empty() {
+            match self.persist_direct_rooms(&dm.pending_direct).await {
+                Ok(()) => {
+                    dm.direct_rooms.extend(dm.pending_direct.keys().cloned());
+                    dm.pending_direct.clear();
+                }
+                Err(error) => warn!(?error, "Could not persist accepted DMs; retrying on next sync"),
+            }
+        }
+    }
+
+    async fn persist_direct_rooms(&self, accepted: &HashMap<String, String>) -> Result<()> {
+        let url = self.homeserver.join(&format!(
+            "/_matrix/client/v3/user/{}/account_data/m.direct", url_escape(&self.user_id),
+        ))?;
+        let response = self.http.get(url.clone()).bearer_auth(&self.token).send().await?;
+        let mut direct: HashMap<String, Vec<String>> = if response.status() == reqwest::StatusCode::NOT_FOUND {
+            let error: serde_json::Value = response.json().await?;
+            ensure!(error["errcode"] == "M_NOT_FOUND", "Unexpected m.direct lookup error: {error}");
+            HashMap::new()
+        } else {
+            response.error_for_status()?.json().await?
+        };
+        for (room, user) in accepted {
+            let rooms = direct.entry(user.clone()).or_default();
+            if !rooms.contains(room) { rooms.push(room.clone()); }
+        }
+        self.http.put(url).bearer_auth(&self.token).json(&direct)
+            .send().await?.error_for_status().context("persisting accepted DM rooms")?;
+        Ok(())
     }
 
     async fn execute(&self, action: &Action) -> Result<()> {
@@ -544,6 +585,77 @@ mod tests {
         command["join"]["!direct:test"]["state"]["events"] = json!([]);
         let actions = dm.plan(&rooms(command), false, "!", &society).await;
         assert!(sent(&actions)[0].starts_with("Pong"));
+    }
+
+    #[tokio::test]
+    async fn saving_accepted_dms_preserves_existing_conversations() {
+        let (client, requests) = crate::notifications::tests::mock_matrix(vec![
+            (200, r#"{"@alice:test":["!old:test","!dm:test"],"@bob:test":["!bob:test"]}"#),
+            (200, "{}"),
+        ]);
+        client.persist_direct_rooms(&HashMap::from([
+            ("!dm:test".to_owned(), ALICE.to_owned()),
+            ("!new:test".to_owned(), ALICE.to_owned()),
+        ])).await.unwrap();
+        requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (_, saved) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(saved[ALICE], json!(["!old:test", "!dm:test", "!new:test"]));
+        assert_eq!(saved["@bob:test"], json!(["!bob:test"]));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires throwaway Synapse at MATRIX_TEST_HOMESERVER"]
+    async fn homeserver_plain_dm_round_trip() -> Result<()> {
+        let hs = std::env::var("MATRIX_TEST_HOMESERVER")?;
+        ensure!(reqwest::Url::parse(&hs)?.host_str() == Some("127.0.0.1"),
+            "Only a loopback throwaway homeserver is allowed");
+        let suffix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let http = reqwest::Client::new();
+        let mut clients = Vec::new();
+        for name in ["bot", "alice"] {
+            let account: Value = http.post(format!("{hs}/_matrix/client/v3/register"))
+                .json(&json!({"username":format!("plain{name}{suffix}"), "password":"local-test-password",
+                    "device_id":name, "auth":{"type":"m.login.dummy"}}))
+                .send().await?.error_for_status()?.json().await?;
+            clients.push(MatrixClient::new(&hs, account["access_token"].as_str().unwrap().into(),
+                account["user_id"].as_str().unwrap().into())?);
+        }
+        let bot = &clients[0];
+        let alice = &clients[1];
+        let created: Value = http.post(format!("{hs}/_matrix/client/v3/createRoom"))
+            .bearer_auth(&alice.token)
+            .json(&json!({"is_direct":true, "preset":"trusted_private_chat", "invite":[bot.user_id]}))
+            .send().await?.error_for_status()?.json().await?;
+        let room = created["room_id"].as_str().unwrap();
+        let society = society();
+        let mut alice_since = None;
+        for run in 1..=2 {
+            // Rebuild all DM state from the server, as a new bot process would.
+            let mut dm = Dm::new(Limits::default(), bot.user_id.clone(), MAIN.into(),
+                HashSet::new(), Arc::new(crate::ratelimit::SystemClock));
+            // A distinct full-state request avoids Synapse's cached invitation-only
+            // initial response when this simulated restart follows immediately.
+            let mut url = bot.sync_url(None)?;
+            url.query_pairs_mut().append_pair("full_state", if run == 2 { "true" } else { "false" });
+            let initial: super::super::SyncResponse = http.get(url).bearer_auth(&bot.token)
+                .send().await?.error_for_status()?.json().await?;
+            dm.update_direct_rooms(&initial.account_data);
+            if run == 2 { assert!(dm.direct_rooms.contains(room), "accepted DM must survive restart"); }
+            bot.process_dm_sync(&mut dm, &initial.rooms, true, "!", &society).await;
+            let command = alice.send_payload(room, &format!("plain-{run}"),
+                &super::super::message_payload("!ping", None)).await?;
+            let incoming = bot.sync(Some(&initial.next_batch)).await?;
+            dm.update_direct_rooms(&incoming.account_data);
+            bot.process_dm_sync(&mut dm, &incoming.rooms, false, "!", &society).await;
+            let received = alice.sync(alice_since.as_deref()).await?;
+            alice_since = Some(received.next_batch.clone());
+            let reply = received.rooms.join.get(room).context("DM room missing from sync")?
+                .timeline.events.iter().find(|event| event.reply_event_id() == Some(&command))
+                .with_context(|| format!("No DM reply in round {run}; known DMs: {:?}", dm.direct_rooms))?;
+            assert!(reply.content.body.as_deref().unwrap().starts_with("Pong"));
+            println!("Plain DM round {run}: first command answered after rebuilding DM state");
+        }
+        Ok(())
     }
 
     #[tokio::test]
