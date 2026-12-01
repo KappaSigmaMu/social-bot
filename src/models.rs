@@ -153,6 +153,7 @@ pub enum SocietyEventKind {
     DefenderVote,
     Inducted,
     CandidateRemoved,
+    Challenged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -223,6 +224,10 @@ pub enum SocietyEvent {
         block_number: u64,
         address: String,
     },
+    Challenged {
+        id: SocietyEventId,
+        cycle: u64,
+    },
 }
 
 impl SocietyEvent {
@@ -237,7 +242,8 @@ impl SocietyEvent {
             | Self::CandidateVote { id, .. }
             | Self::DefenderVote { id, .. }
             | Self::Inducted { id, .. }
-            | Self::CandidateRemoved { id, .. } => id,
+            | Self::CandidateRemoved { id, .. }
+            | Self::Challenged { id, .. } => id,
         }
     }
 }

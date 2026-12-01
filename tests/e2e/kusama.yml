@@ -5,7 +5,6 @@ endpoint:
 #  - wss://sys.ibp.network/asset-hub-kusama
 mock-signature-host: true
 block: ${env.KUSAMA_BLOCK_NUMBER}
-db: ./db.sqlite
 # wasm-override: ./custom-kusama-runtime.wasm
 runtime-log-level: 5
 

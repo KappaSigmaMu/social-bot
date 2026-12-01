@@ -24,11 +24,11 @@ impl OverrideStore {
             [],
         )?;
         self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS weekly_threads (
+            "CREATE TABLE IF NOT EXISTS challenge_threads (
                 room TEXT NOT NULL,
-                week TEXT NOT NULL,
+                cycle TEXT NOT NULL,
                 event_id TEXT NOT NULL,
-                PRIMARY KEY (room, week)
+                PRIMARY KEY (room, cycle)
             );
             CREATE TABLE IF NOT EXISTS sent_notifications (
                 room TEXT NOT NULL,
@@ -93,22 +93,34 @@ impl OverrideStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    pub fn weekly_thread(&self, room: &str, week: u64) -> Result<Option<String>> {
+    pub fn challenge_thread(&self, room: &str, cycle: u64) -> Result<Option<String>> {
         self.conn
             .query_row(
-                "SELECT event_id FROM weekly_threads WHERE room = ?1 AND week = ?2",
-                params![room, week.to_string()],
+                "SELECT event_id FROM challenge_threads WHERE room = ?1 AND cycle = ?2",
+                params![room, cycle.to_string()],
                 |row| row.get(0),
             )
             .optional()
             .map_err(Into::into)
     }
 
-    pub fn set_weekly_thread(&self, room: &str, week: u64, event_id: &str) -> Result<()> {
+    pub fn latest_challenge_thread(&self, room: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT event_id FROM challenge_threads WHERE room = ?1
+                 ORDER BY length(cycle) DESC, cycle DESC LIMIT 1",
+                params![room],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_challenge_thread(&self, room: &str, cycle: u64, event_id: &str) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO weekly_threads (room, week, event_id) VALUES (?1, ?2, ?3)
-             ON CONFLICT (room, week) DO NOTHING",
-            params![room, week.to_string(), event_id],
+            "INSERT INTO challenge_threads (room, cycle, event_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT (room, cycle) DO NOTHING",
+            params![room, cycle.to_string(), event_id],
         )?;
         Ok(())
     }
@@ -202,28 +214,29 @@ mod tests {
     }
 
     #[test]
-    fn weekly_threads_are_idempotent_and_isolated_by_room_and_week() {
+    fn challenge_threads_are_idempotent_and_isolated_by_room_and_cycle() {
         let store = store();
-        assert_eq!(store.weekly_thread("room", 0).unwrap(), None);
-        store.set_weekly_thread("room", 0, "$first").unwrap();
-        store.set_weekly_thread("room", 0, "$first").unwrap();
-        store.set_weekly_thread("room", 0, "$replacement").unwrap();
-        store.set_weekly_thread("other-room", 0, "$other").unwrap();
-        store.set_weekly_thread("room", 1, "$next-week").unwrap();
+        assert_eq!(store.challenge_thread("room", 0).unwrap(), None);
+        store.set_challenge_thread("room", 0, "$first").unwrap();
+        store.set_challenge_thread("room", 0, "$first").unwrap();
+        store.set_challenge_thread("room", 0, "$replacement").unwrap();
+        store.set_challenge_thread("other-room", 0, "$other").unwrap();
+        store.set_challenge_thread("room", 9, "$nine").unwrap();
+        store.set_challenge_thread("room", 10, "$ten").unwrap();
 
         assert_eq!(
-            store.weekly_thread("room", 0).unwrap().as_deref(),
+            store.challenge_thread("room", 0).unwrap().as_deref(),
             Some("$first")
         );
         assert_eq!(
-            store.weekly_thread("other-room", 0).unwrap().as_deref(),
+            store.challenge_thread("other-room", 0).unwrap().as_deref(),
             Some("$other")
         );
         assert_eq!(
-            store.weekly_thread("room", 1).unwrap().as_deref(),
-            Some("$next-week")
+            store.latest_challenge_thread("room").unwrap().as_deref(),
+            Some("$ten")
         );
-        assert_eq!(store.weekly_thread("room", 2).unwrap(), None);
+        assert_eq!(store.challenge_thread("room", 2).unwrap(), None);
     }
 
     #[test]
@@ -264,7 +277,12 @@ mod tests {
                     address TEXT PRIMARY KEY,
                     matrix_handle TEXT NOT NULL
                 );
-                INSERT INTO accounts (address, matrix_handle) VALUES ('addr', '@user:example.org');",
+                INSERT INTO accounts (address, matrix_handle) VALUES ('addr', '@user:example.org');
+                CREATE TABLE weekly_threads (
+                    room TEXT NOT NULL, week TEXT NOT NULL, event_id TEXT NOT NULL,
+                    PRIMARY KEY (room, week)
+                );
+                INSERT INTO weekly_threads VALUES ('room', '1795996800', '$legacy');",
             )
             .unwrap();
         }
@@ -279,7 +297,7 @@ mod tests {
             let store = OverrideStore::open(&path).unwrap();
             for value in values {
                 store
-                    .set_weekly_thread("room", value, &format!("${value}"))
+                    .set_challenge_thread("room", value, &format!("${value}"))
                     .unwrap();
                 store.confirm_poi("room", value, "defender").unwrap();
             }
@@ -289,7 +307,7 @@ mod tests {
             let store = OverrideStore::open(&path).unwrap();
             for value in values {
                 assert_eq!(
-                    store.weekly_thread("room", value).unwrap(),
+                    store.challenge_thread("room", value).unwrap(),
                     Some(format!("${value}"))
                 );
                 assert!(store.poi_confirmed("room", value, "defender").unwrap());
@@ -298,7 +316,7 @@ mod tests {
                         .poi_confirmed("other-room", value, "defender")
                         .unwrap()
                 );
-                assert_eq!(store.weekly_thread("other-room", value).unwrap(), None);
+                assert_eq!(store.challenge_thread("other-room", value).unwrap(), None);
             }
             assert!(!store.poi_confirmed("room", 1, "defender").unwrap());
             assert!(store.notification_sent("room", "event").unwrap());
@@ -318,9 +336,15 @@ mod tests {
             assert!(store.notification_sent("room", "event").unwrap());
             assert!(store.poi_confirmed("room", u64::MAX, "defender").unwrap());
             assert_eq!(
-                store.weekly_thread("room", u64::MAX).unwrap(),
+                store.challenge_thread("room", u64::MAX).unwrap(),
                 Some(format!("${}", u64::MAX))
             );
+            let legacy: String = store.conn.query_row(
+                "SELECT event_id FROM weekly_threads WHERE room = 'room' AND week = '1795996800'",
+                [],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(legacy, "$legacy");
         }
     }
 }

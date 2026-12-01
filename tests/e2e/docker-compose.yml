@@ -1,3 +1,5 @@
+name: society-rotation-e2e
+
 services:
   chopsticks:
     image: node:22-bookworm-slim
@@ -13,8 +15,6 @@ services:
         --build-block-mode=Instant
     volumes:
       - .:/e2e:ro
-    ports:
-      - "8000:8000"
     healthcheck:
       test:
         - CMD
@@ -31,8 +31,6 @@ services:
     command: ["python", "matrix_mock.py"]
     volumes:
       - .:/e2e:ro
-    ports:
-      - "18008:8008"
     healthcheck:
       test:
         - CMD
@@ -44,6 +42,7 @@ services:
       retries: 30
 
   bot:
+    working_dir: /tmp
     build:
       context: ../..
     environment:
@@ -55,6 +54,8 @@ services:
       DB_PATH: /tmp/society_overrides.db
       PREFIX: "!"
       RUST_LOG: warn
+    volumes:
+      - bot-data:/tmp
     depends_on:
       chopsticks:
         condition: service_healthy
@@ -67,8 +68,14 @@ services:
     command: ["python", "run_e2e.py"]
     volumes:
       - .:/e2e:ro
+      - /var/run/docker.sock:/var/run/docker.sock
     environment:
       MATRIX_TEST_URL: http://matrix:8008
+      CHAIN_TEST_URL: http://chopsticks:8000
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-society-rotation-e2e}
     depends_on:
       bot:
         condition: service_started
+
+volumes:
+  bot-data:

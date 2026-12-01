@@ -1,13 +1,13 @@
 use crate::chain::{ChainData, Society, SubxtKusama};
 use crate::matrix::MatrixClient;
 use crate::messages;
-use crate::models::{Bid, CandidatePeriodKind, SocietyEvent, SocietyEventKind};
+use crate::models::{Bid, SocietyEvent, SocietyEventKind};
 use crate::reminders::{ReminderKind, due_reminders, due_weekly_reminders};
 use crate::store::OverrideStore;
 use anyhow::{Result, anyhow};
 use blake2::{Blake2b512, Digest};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::sleep;
 use tracing::error;
@@ -19,17 +19,6 @@ pub struct Notifications {
     room_id: String,
     store: Arc<Mutex<OverrideStore>>,
     sending: AsyncMutex<()>,
-}
-
-// Unix epoch was a Thursday; the first nonnegative Monday was January 5.
-fn monday_start(seconds: u64) -> u64 {
-    const MONDAY: u64 = 4 * 86_400;
-    const WEEK: u64 = 7 * 86_400;
-    seconds.saturating_sub(MONDAY) / WEEK * WEEK + MONDAY
-}
-
-fn now() -> Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
 fn transaction_id(room: &str, key: &str) -> String {
@@ -53,6 +42,7 @@ fn event_key(event: &SocietyEvent) -> String {
         SocietyEventKind::DefenderVote => "defender-vote",
         SocietyEventKind::Inducted => "inducted",
         SocietyEventKind::CandidateRemoved => "candidate-removed",
+        SocietyEventKind::Challenged => "challenged",
     };
     format!(
         "event:{}:{}:{kind}",
@@ -82,27 +72,27 @@ impl Notifications {
     }
 
     // Caller holds sending through the HTTP request and durable acknowledgement.
-    async fn ensure_root_locked(&self, prefix: &str, seconds: u64) -> Result<String> {
-        let week = monday_start(seconds);
-        if let Some(root) = self.store()?.weekly_thread(&self.room_id, week)? {
+    async fn ensure_root_locked(&self, prefix: &str, cycle: u64) -> Result<String> {
+        if let Some(root) = self.store()?.challenge_thread(&self.room_id, cycle)? {
             return Ok(root);
         }
         let root = self
             .matrix
             .send_root_message(
                 &self.room_id,
-                &messages::weekly_thread_message(week, prefix),
-                &transaction_id(&self.room_id, &format!("week:{week}")),
+                &messages::challenge_thread_message(cycle, prefix),
+                &transaction_id(&self.room_id, &format!("challenge:{cycle}")),
             )
             .await?;
         self.store()?
-            .set_weekly_thread(&self.room_id, week, &root)?;
+            .set_challenge_thread(&self.room_id, cycle, &root)?;
         Ok(root)
     }
 
-    pub async fn ensure_week(&self, prefix: &str) -> Result<()> {
+    async fn bootstrap<C: ChainData>(&self, society: &Society<C>, prefix: &str) -> Result<()> {
         let _guard = self.sending.lock().await;
-        self.ensure_root_locked(prefix, now()?).await?;
+        let cycle = society.challenge_round_count().await?;
+        self.ensure_root_locked(prefix, cycle).await?;
         Ok(())
     }
 
@@ -130,9 +120,10 @@ impl Notifications {
         Ok(())
     }
 
-    async fn send(&self, prefix: &str, key: &str, body: &str, mentions: &[String]) -> Result<()> {
+    async fn send(&self, cycle: u64, key: &str, body: &str, mentions: &[String]) -> Result<()> {
         let _guard = self.sending.lock().await;
-        let root = self.ensure_root_locked(prefix, now()?).await?;
+        let root = self.store()?.challenge_thread(&self.room_id, cycle)?
+            .ok_or_else(|| anyhow!("challenge rotation {cycle} has not been announced"))?;
         self.send_locked(&root, key, body, mentions).await
     }
 
@@ -165,6 +156,12 @@ impl Notifications {
         }
         let mut mentions = Vec::new();
         let mut body = match event {
+            SocietyEvent::Challenged { cycle, .. } => {
+                let _guard = self.sending.lock().await;
+                self.ensure_root_locked(prefix, *cycle).await?;
+                self.store()?.mark_notification_sent(&self.room_id, &key)?;
+                return Ok(());
+            }
             SocietyEvent::Bid {
                 block_number,
                 address,
@@ -263,7 +260,11 @@ impl Notifications {
         if !matches!(event, SocietyEvent::Inducted { .. } | SocietyEvent::CandidateRemoved { .. }) {
             mentions.clear();
         }
-        self.send(prefix, &key, &body, &mentions).await
+        let _guard = self.sending.lock().await;
+        let Some(root) = self.store()?.latest_challenge_thread(&self.room_id)? else {
+            return Err(anyhow!("startup challenge thread is not initialized"));
+        };
+        self.send_locked(&root, &key, &body, &mentions).await
     }
 
     pub async fn run_periodic<C: ChainData>(
@@ -272,12 +273,18 @@ impl Notifications {
         rpc_chain: SubxtKusama,
         prefix: String,
     ) {
-        let mut last_period = None;
         loop {
-            if let Err(err) = self.ensure_week(&prefix).await {
-                error!(?err, "failed to ensure weekly thread; retrying next poll");
+            match self.bootstrap(society.as_ref(), &prefix).await {
+                Ok(()) => break,
+                Err(err) => {
+                    error!(?err, "failed to initialize challenge thread; reconnecting RPC");
+                    rpc_chain.reconnect().await;
+                    sleep(Duration::from_secs(5)).await;
+                }
             }
-            if let Err(err) = self.poll(society.as_ref(), &prefix, &mut last_period).await {
+        }
+        loop {
+            if let Err(err) = self.poll(society.as_ref()).await {
                 error!(?err, "failed to poll notifications; reconnecting RPC");
                 rpc_chain.reconnect().await;
             }
@@ -285,15 +292,14 @@ impl Notifications {
         }
     }
 
-    async fn poll<C: ChainData>(
-        &self,
-        society: &Society<C>,
-        prefix: &str,
-        last_period: &mut Option<CandidatePeriodKind>,
-    ) -> Result<()> {
+    async fn poll<C: ChainData>(&self, society: &Society<C>) -> Result<()> {
         let snapshot = society.reminder_snapshot().await?;
+        if self.store()?.challenge_thread(&self.room_id, snapshot.cycle)?.is_none() {
+            return Ok(());
+        }
         let period = society.get_candidate_period().await?;
-        if last_period.is_some_and(|previous| previous != period.kind) {
+        let key = format!("period:{}:{:?}", snapshot.period_cycle, period.kind);
+        if !self.store()?.notification_sent(&self.room_id, &key)? {
             let defender = society.get_defending().await?;
             let candidates = society.get_candidates().await?;
             let head = society.get_head_display().await?;
@@ -306,10 +312,8 @@ impl Notifications {
                 skeptic.as_deref(),
                 true,
             );
-            let key = format!("period:{}:{:?}", snapshot.period_cycle, period.kind);
-            self.send(prefix, &key, &body, &[]).await?;
+            self.send(snapshot.cycle, &key, &body, &[]).await?;
         }
-        *last_period = Some(period.kind);
         let confirmed = match snapshot.defender.as_deref() {
             Some(address) => self
                 .store()?
@@ -318,7 +322,7 @@ impl Notifications {
         };
         if confirmed && let Some(defender) = snapshot.defender.as_deref() {
             let key = format!("poi-confirmed:{}:{defender}", snapshot.cycle);
-            self.send(prefix, &key, POI_RECEIPT, &[]).await?;
+            self.send(snapshot.cycle, &key, POI_RECEIPT, &[]).await?;
         }
         for reminder in due_reminders(&snapshot, confirmed) {
             let mut mentions = Vec::new();
@@ -333,19 +337,19 @@ impl Notifications {
             {
                 continue;
             }
-            let root = self.ensure_root_locked(prefix, now()?).await?;
+            let root = self.store()?.challenge_thread(&self.room_id, snapshot.cycle)?
+                .ok_or_else(|| anyhow!("challenge rotation {} has not been announced", snapshot.cycle))?;
             self.send_locked(&root, &reminder.key, &body, &mentions)
                 .await?;
         }
         let weekly = society.weekly_snapshot().await?;
-        self.send_weekly_reminders(society, prefix, &weekly).await?;
+        self.send_weekly_reminders(society, &weekly).await?;
         Ok(())
     }
 
     async fn send_weekly_reminders<C: ChainData>(
         &self,
         society: &Society<C>,
-        prefix: &str,
         snapshot: &crate::models::WeeklySnapshot,
     ) -> Result<()> {
         for reminder in due_weekly_reminders(snapshot) {
@@ -355,7 +359,7 @@ impl Notifications {
             let mut mentions = Vec::new();
             let account = Self::account(society, &reminder.address, &mut mentions).await?;
             let body = messages::weekly_reminder_message(&reminder.kind, &account);
-            self.send(prefix, &reminder.key, &body, &mentions).await?;
+            self.send(snapshot.cycle, &reminder.key, &body, &mentions).await?;
         }
         Ok(())
     }
@@ -368,19 +372,6 @@ impl Notifications {
         body: &str,
         thread_root: Option<&str>,
     ) -> Result<bool> {
-        self.handle_poi_at(society, prefix, sender, body, thread_root, now()?)
-            .await
-    }
-
-    async fn handle_poi_at<C: ChainData>(
-        &self,
-        society: &Society<C>,
-        prefix: &str,
-        sender: &str,
-        body: &str,
-        thread_root: Option<&str>,
-        seconds: u64,
-    ) -> Result<bool> {
         if body.trim() != format!("{prefix}poi") {
             return Ok(false);
         }
@@ -388,13 +379,13 @@ impl Notifications {
             return Ok(true);
         };
         let _guard = self.sending.lock().await;
+        let snapshot = society.reminder_snapshot().await?;
         let active = self
             .store()?
-            .weekly_thread(&self.room_id, monday_start(seconds))?;
+            .challenge_thread(&self.room_id, snapshot.cycle)?;
         if active.as_deref() != Some(thread_root) {
             return Ok(true);
         }
-        let snapshot = society.reminder_snapshot().await?;
         let Some(defender) = snapshot.defender.as_deref() else {
             return Ok(true);
         };
@@ -414,15 +405,6 @@ impl Notifications {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn week_rolls_over_only_on_monday_utc() {
-        let monday = 1_795_996_800; // 2026-11-30 00:00 UTC
-        assert_eq!(monday_start(monday), monday);
-        assert_eq!(monday_start(monday + 604_799), monday);
-        assert_eq!(monday_start(monday + 604_800), monday + 604_800);
-        assert_eq!(monday_start(monday - 1), monday - 604_800);
-    }
 
     #[test]
     fn transaction_ids_are_stable_scoped_and_safe() {
@@ -512,19 +494,19 @@ mod tests {
         let db = tempfile::NamedTempFile::new().unwrap();
         let store = Arc::new(Mutex::new(OverrideStore::open(db.path()).unwrap()));
         let notifications = Notifications::new(matrix.clone(), "!room:test".into(), store.clone());
-        let monday = 1_795_996_800;
+        let cycle = 7;
         {
             let _guard = notifications.sending.lock().await;
-            assert!(notifications.ensure_root_locked("!", monday).await.is_err());
+            assert!(notifications.ensure_root_locked("!", cycle).await.is_err());
             assert_eq!(
                 store
                     .lock()
                     .unwrap()
-                    .weekly_thread("!room:test", monday)
+                    .challenge_thread("!room:test", cycle)
                     .unwrap(),
                 None
             );
-            let root = notifications.ensure_root_locked("!", monday).await.unwrap();
+            let root = notifications.ensure_root_locked("!", cycle).await.unwrap();
             assert_eq!(root, "$week-one");
             assert!(
                 notifications
@@ -561,7 +543,7 @@ mod tests {
         {
             let _guard = reopened.sending.lock().await;
             assert_eq!(
-                reopened.ensure_root_locked("!", monday + 10).await.unwrap(),
+                reopened.ensure_root_locked("!", cycle).await.unwrap(),
                 "$week-one"
             );
             reopened
@@ -570,7 +552,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 reopened
-                    .ensure_root_locked("!", monday + 604_800)
+                    .ensure_root_locked("!", cycle + 1)
                     .await
                     .unwrap(),
                 "$week-two"
@@ -588,7 +570,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn simultaneous_senders_create_only_one_weekly_root() {
+    async fn simultaneous_senders_create_only_one_challenge_root() {
         let (matrix, requests) = mock_matrix(vec![(200, r#"{"event_id":"$root"}"#)]);
         let notifications = Notifications::new(
             matrix,
@@ -598,7 +580,7 @@ mod tests {
         let ensure = || async {
             let _guard = notifications.sending.lock().await;
             notifications
-                .ensure_root_locked("!", 1_795_996_800)
+                .ensure_root_locked("!", 7)
                 .await
                 .unwrap()
         };
@@ -606,6 +588,60 @@ mod tests {
         assert_eq!(first, "$root");
         assert_eq!(second, first);
         requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn challenged_events_rotate_threads_and_replay_does_not_duplicate_roots() {
+        use crate::models::{SocietyEventId, SocietyEventKind};
+
+        let (matrix, requests) = mock_matrix(vec![
+            (200, r#"{"event_id":"$round-seven"}"#),
+            (200, r#"{"event_id":"$unbid-seven"}"#),
+            (200, r#"{"event_id":"$round-eight"}"#),
+            (200, r#"{"event_id":"$unbid-eight"}"#),
+        ]);
+        let society = Society::new(PoiChain, OverrideStore::open(":memory:").unwrap());
+        let store = society.notification_store();
+        let notifications = Notifications::new(matrix.clone(), "!room:test".into(), store.clone());
+        let challenged = |cycle| SocietyEvent::Challenged {
+            id: SocietyEventId {
+                block_hash: [cycle as u8; 32],
+                event_index: 1,
+                kind: SocietyEventKind::Challenged,
+            },
+            cycle,
+        };
+        let unbid = |cycle| SocietyEvent::Unbid {
+            id: SocietyEventId {
+                block_hash: [cycle as u8; 32],
+                event_index: 2,
+                kind: SocietyEventKind::Unbid,
+            },
+            block_number: cycle,
+            address: "defender".into(),
+        };
+        notifications.bootstrap(&society, "!").await.unwrap();
+        let startup_restart = Notifications::new(matrix.clone(), "!room:test".into(), store.clone());
+        startup_restart.bootstrap(&society, "!").await.unwrap();
+        notifications.announce_event(&society, "!", &challenged(7)).await.unwrap();
+        notifications.announce_event(&society, "!", &unbid(7)).await.unwrap();
+        notifications.announce_event(&society, "!", &challenged(8)).await.unwrap();
+        let restarted = Notifications::new(matrix, "!room:test".into(), store);
+        restarted.announce_event(&society, "!", &challenged(8)).await.unwrap();
+        restarted.announce_event(&society, "!", &challenged(7)).await.unwrap();
+        restarted.announce_event(&society, "!", &unbid(8)).await.unwrap();
+
+        let sent: Vec<_> = (0..4)
+            .map(|_| requests.recv_timeout(Duration::from_secs(5)).unwrap().1)
+            .collect();
+        assert!(sent[0].get("m.relates_to").is_none());
+        assert_eq!(sent[1]["m.relates_to"]["event_id"], "$round-seven");
+        assert!(sent[2].get("m.relates_to").is_none());
+        assert_eq!(sent[3]["m.relates_to"]["event_id"], "$round-eight");
+        for reply in [&sent[1], &sent[3]] {
+            assert_eq!(reply["m.relates_to"]["rel_type"], "m.thread");
+        }
         assert!(requests.try_recv().is_err());
     }
 
@@ -671,11 +707,10 @@ mod tests {
             mock_matrix(vec![(500, "{}"), (200, r#"{"event_id":"$receipt"}"#)]);
         let society = Society::new(PoiChain, OverrideStore::open(":memory:").unwrap());
         let store = society.notification_store();
-        let monday = 1_795_996_800;
         store
             .lock()
             .unwrap()
-            .set_weekly_thread("!room:test", monday, "$active")
+            .set_challenge_thread("!room:test", 7, "$active")
             .unwrap();
         let notifications = Notifications::new(matrix, "!room:test".into(), store.clone());
         for (sender, root) in [
@@ -685,7 +720,7 @@ mod tests {
         ] {
             assert!(
                 notifications
-                    .handle_poi_at(&society, "!", sender, "!poi", root, monday)
+                    .handle_poi(&society, "!", sender, "!poi", root)
                     .await
                     .unwrap()
             );
@@ -699,26 +734,24 @@ mod tests {
         }
         assert!(
             !notifications
-                .handle_poi_at(
+                .handle_poi(
                     &society,
                     "!",
                     "@defender:test",
                     "!other",
-                    Some("$active"),
-                    monday
+                    Some("$active")
                 )
                 .await
                 .unwrap()
         );
         assert!(
             notifications
-                .handle_poi_at(
+                .handle_poi(
                     &society,
                     "!",
                     "@defender:test",
                     "!poi",
-                    Some("$active"),
-                    monday
+                    Some("$active")
                 )
                 .await
                 .is_err()
@@ -739,26 +772,24 @@ mod tests {
         );
         assert!(
             notifications
-                .handle_poi_at(
+                .handle_poi(
                     &society,
                     "!",
                     "@defender:test",
                     "!poi",
-                    Some("$active"),
-                    monday
+                    Some("$active")
                 )
                 .await
                 .unwrap()
         );
         assert!(
             notifications
-                .handle_poi_at(
+                .handle_poi(
                     &society,
                     "!",
                     "@defender:test",
                     "!poi",
-                    Some("$active"),
-                    monday
+                    Some("$active")
                 )
                 .await
                 .unwrap()
@@ -788,6 +819,10 @@ mod tests {
             "!room:test".into(),
             society.notification_store(),
         );
+        {
+            let _guard = notifications.sending.lock().await;
+            notifications.ensure_root_locked("!", 7).await.unwrap();
+        }
         let induction = SocietyEvent::Inducted {
             id: SocietyEventId {
                 block_hash: [1; 32],
@@ -830,6 +865,7 @@ mod tests {
             (200, r#"{"event_id":"$candidate-skeptic"}"#),
             (200, r#"{"event_id":"$self-vote"}"#),
             (200, r#"{"event_id":"$defender-skeptic"}"#),
+            (200, r#"{"event_id":"$next-root"}"#),
             (200, r#"{"event_id":"$claim-next-round"}"#),
         ]);
         let mut chain = FakeChain::default();
@@ -841,15 +877,19 @@ mod tests {
         let notifications = Notifications::new(matrix.clone(), "!room:test".into(),
             Arc::new(Mutex::new(OverrideStore::open(db.path()).unwrap())));
         let mut snapshot = crate::reminders::tests::weekly_snapshot(1_600);
+        {
+            let _guard = notifications.sending.lock().await;
+            notifications.ensure_root_locked("!", snapshot.cycle).await.unwrap();
+        }
         let mut old = snapshot.candidates[0].clone();
         old.address = "unclaimed".into();
         old.round -= 1;
         snapshot.candidates.push(old);
-        notifications.send_weekly_reminders(&society, "!", &snapshot).await.unwrap();
+        notifications.send_weekly_reminders(&society, &snapshot).await.unwrap();
         drop(notifications);
         let restarted = Notifications::new(matrix, "!room:test".into(),
             Arc::new(Mutex::new(OverrideStore::open(db.path()).unwrap())));
-        restarted.send_weekly_reminders(&society, "!", &snapshot).await.unwrap();
+        restarted.send_weekly_reminders(&society, &snapshot).await.unwrap();
         requests.recv_timeout(Duration::from_secs(5)).unwrap();
         let claim = requests.recv_timeout(Duration::from_secs(5)).unwrap().1;
         assert!(claim["body"].as_str().unwrap().contains("unclaimed"));
@@ -866,9 +906,15 @@ mod tests {
         snapshot.round += 1;
         snapshot.block_number = 1_700;
         snapshot.candidates.remove(0);
-        restarted.send_weekly_reminders(&society, "!", &snapshot).await.unwrap();
+        {
+            let _guard = restarted.sending.lock().await;
+            restarted.ensure_root_locked("!", snapshot.cycle).await.unwrap();
+        }
+        restarted.send_weekly_reminders(&society, &snapshot).await.unwrap();
+        requests.recv_timeout(Duration::from_secs(5)).unwrap();
         let rollover = requests.recv_timeout(Duration::from_secs(5)).unwrap().1;
         assert!(rollover["body"].as_str().unwrap().contains("Claim open"));
+        assert_eq!(rollover["m.relates_to"]["event_id"], "$next-root");
         assert!(requests.try_recv().is_err());
     }
 
@@ -883,6 +929,10 @@ mod tests {
         chain.identities.insert("candidate".into(), "@candidate:test".into());
         let society = Society::new(chain, OverrideStore::open(":memory:").unwrap());
         let notifications = Notifications::new(matrix, "!room:test".into(), society.notification_store());
+        {
+            let _guard = notifications.sending.lock().await;
+            notifications.ensure_root_locked("!", 7).await.unwrap();
+        }
         let id = |kind| SocietyEventId { block_hash: [1; 32], event_index: 2, kind };
         let events = [
             SocietyEvent::Vouch { id: id(SocietyEventKind::Vouch), block_number: 42,
