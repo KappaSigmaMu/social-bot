@@ -843,9 +843,7 @@ mod poi_tests {
         ]);
         let society = poi_test_society();
         let store = society.notification_store();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        let monday = (now - 4 * 86_400) / 604_800 * 604_800 + 4 * 86_400;
-        store.lock().unwrap().set_weekly_thread("!room:test", monday, "$active").unwrap();
+        store.lock().unwrap().set_challenge_thread("!room:test", 7, "$active").unwrap();
         let notifications = Notifications::new(matrix.clone(), "!room:test".into(), store.clone());
         let event: RoomEvent = serde_json::from_value(json!({
             "type": "m.room.message", "event_id": "$command", "sender": "@helper:test",

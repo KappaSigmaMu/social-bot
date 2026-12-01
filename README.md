@@ -14,10 +14,11 @@ Commands use `!` by default; set `PREFIX` to change it.
 | Matrix address links | `!set_address <address> [signature]`, `!unset_address`, `!me` |
 | Proof of ink | Image/video in the current thread; `!poi <address>` replies attribute unlinked accounts |
 
-### Automatic updates stay in one weekly thread
+### Automatic updates stay in one challenge-round thread
 
-The bot creates a weekly root at startup and checks for rollover every 60 seconds.
-Weeks start Monday at 00:00 UTC. The root is the only top-level automatic post.
+At startup, the bot creates or reuses the current finalized `ChallengeRoundCount` root.
+Each finalized `Society::Challenged` opens the next root before other same-block updates, including the previous challenge's result.
+Calendar weeks never select threads. The root is the only top-level automatic post.
 Bid, vouch, unbid, unvouch, automatic bid removal, votes, challenge results, and period changes appear as thread replies.
 Bid and vote updates do not ping participants.
 Vote posts include finalized end-of-block weighted totals, distinct voter counts, and approval status.
@@ -63,7 +64,7 @@ They cannot authorize PoI or `!me`. On-chain Matrix identities still work withou
 
 ### Record proof of ink
 
-Defenders and candidates post an image or video in the current weekly thread from their linked Matrix ID.
+Defenders and candidates post an image or video in the current challenge-round thread from their linked Matrix ID.
 The bot records the media and stops PoI reminders for that account in that thread and challenge round.
 Approved candidates also need media, even with a 1–0 tally.
 
@@ -77,6 +78,7 @@ Plain `!poi`, edits, redacted messages, files, and posts outside the current thr
 `DB_PATH` stores signed links, pending challenges, historical overrides, thread roots, notification deduplication, and PoI media records.
 Keep this SQLite database across restarts to reuse roots and retain reminder and confirmation state.
 Stable Matrix transaction IDs also prevent duplicate sends when a request is retried.
+Legacy `weekly_threads` rows remain readable but never select a posting destination.
 
 ## Configuration
 
@@ -207,7 +209,8 @@ Reports are written to:
 The Docker e2e harness starts Chopsticks, a mock Matrix homeserver, the bot, and an assertion runner. It exercises Matrix commands, live Kusama reads, and unsigned address-link rejection:
 
 ```sh
-docker compose -f tests/e2e/docker-compose.yml up --build --abort-on-container-exit --exit-code-from e2e
+docker compose -f tests/e2e/docker-compose.yml up --build -d bot
+docker compose -f tests/e2e/docker-compose.yml run --rm e2e
 ```
 
 The default checked-in Chopsticks config is [tests/e2e/kusama.yml](/Users/laurogripa/code/kusama/element-bot/tests/e2e/kusama.yml), copied from `../kappasigmamu.github.io/config/kusama.yml`. That file targets Asset Hub.
@@ -273,7 +276,7 @@ cargo society:bid
 cargo society:unbid
 ```
 
-The bot sends each observed bid/unbid event into the weekly thread, keyed by block hash and event index.
+The bot sends each observed bid/unbid event into the challenge-round thread, keyed by block hash and event index.
 Sent-event deduplication persists in `DB_PATH`; restarting with the same database does not reset it.
 
 - `**New bid** (block X)` with the bidder and amount in KSM

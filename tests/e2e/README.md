@@ -40,7 +40,7 @@ All tested replies and automatic messages must reference the active root with `m
 Automatic replies also require a fallback reply to that root and `is_falling_back: true`.
 The runner restarts the bot after startup and each rotation, retaining its database and checking for duplicate roots.
 It also checks that `!ping` replies directly to its command event inside the thread.
-An out-of-thread `!poi` must not receive a command reply.
+Plain `!poi` explains the media requirement without recording proof of ink.
 
 The mock returns unique event IDs and reuses them for repeated sends with the same transaction ID.
 Transactions are scoped by authorization token and room. Retries retain the original content without adding another message.
@@ -63,8 +63,10 @@ They warn before `RoundCount > candidacy.round + 1` permits `drop_candidate`; re
 Already-droppable candidacies receive no reminder.
 Approved candidacies do not expire and receive no expiry or claim-deadline reminders.
 
-Only the current defender's linked Matrix account can self-report `!poi` in the active challenge thread.
-This suppresses PoI reminders for that `ChallengeRoundCount`; it does not verify external PoI or wallet ownership.
+Defenders and candidates post image/video evidence in the active challenge thread from their linked Matrix accounts.
+Anyone can attribute media to an unlinked eligible account with `!poi <address>` as a reply.
+Signed links and on-chain identities authorize media; legacy unsigned mappings only provide mentions and re-verification hints.
+Records suppress PoI reminders for that room, root, challenge round, and account; they do not judge the ink.
 `DB_PATH` retains roots, sent-notification records, and confirmations across restarts, alongside address overrides.
 Migration preserves legacy `weekly_threads` rows without interpreting calendar timestamps as challenge rounds.
 Keep the database when testing persistence; `docker compose down -v` removes disposable test volumes.

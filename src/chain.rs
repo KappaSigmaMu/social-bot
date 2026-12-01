@@ -139,16 +139,6 @@ where
         ))
     }
 
-    pub async fn get_candidate_addresses(&self) -> Result<Vec<String>> {
-        Ok(self
-            .chain
-            .candidates_raw()
-            .await?
-            .into_iter()
-            .map(|candidate| candidate.address_or_handle)
-            .collect())
-    }
-
     pub async fn get_candidates(&self) -> Result<Vec<Candidate>> {
         let mut candidates = self.chain.candidates_raw().await?;
         for candidate in &mut candidates {
@@ -493,6 +483,31 @@ impl SubxtKusama {
                 }
                 None => cycle,
             };
+            let events = at_block.events().fetch().await?;
+            // Intake and challenge rotations share a block. Open its thread
+            // before delivering any of that block's other Society updates.
+            for event in events.iter() {
+                let event = event?;
+                if event.pallet_name() == "Society" && event.event_name() == "Challenged" {
+                    let challenged = SocietyEvent::Challenged {
+                        id: SocietyEventId {
+                            block_hash,
+                            event_index: event.index(),
+                            kind: SocietyEventKind::Challenged,
+                        },
+                        cycle,
+                    };
+                    loop {
+                        match on_event(challenged.clone()).await {
+                            Ok(()) => break,
+                            Err(err) => {
+                                error!(?err, "challenge notification failed; retrying retained event");
+                                sleep(RPC_RETRY_DELAY).await;
+                            }
+                        }
+                    }
+                }
+            }
             if cycle > prior_cycle {
                 let parent = self.client().await.at_block(block_number - 1).await?;
                 if let Some(result) = challenge_result_at(&parent, &at_block).await? {
@@ -508,31 +523,6 @@ impl SubxtKusama {
                 }
             }
             previous_cycle = Some(cycle);
-            let events = at_block.events().fetch().await?;
-            // Intake and challenge rotations share a block. Open its thread
-            // before delivering any of that block's other Society updates.
-            for event in events.iter() {
-                let event = event?;
-                if event.pallet_name() == "Society" && event.event_name() == "Challenged" {
-                    let challenged = SocietyEvent::Challenged {
-                        id: SocietyEventId {
-                            block_hash,
-                            event_index: event.index(),
-                            kind: SocietyEventKind::Challenged,
-                        },
-                        cycle: storage_u64(&at_block, "ChallengeRoundCount").await?,
-                    };
-                    loop {
-                        match on_event(challenged.clone()).await {
-                            Ok(()) => break,
-                            Err(err) => {
-                                error!(?err, "challenge notification failed; retrying retained event");
-                                sleep(RPC_RETRY_DELAY).await;
-                            }
-                        }
-                    }
-                }
-            }
             for event in events.iter() {
                 let event = event?;
                 if event.pallet_name() != "Society" || event.event_name() == "Challenged" {

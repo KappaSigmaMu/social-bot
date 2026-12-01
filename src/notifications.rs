@@ -36,17 +36,6 @@ impl AccountMentions {
     }
 }
 
-// Unix epoch was a Thursday; the first nonnegative Monday was January 5.
-fn monday_start(seconds: u64) -> u64 {
-    const MONDAY: u64 = 4 * 86_400;
-    const WEEK: u64 = 7 * 86_400;
-    seconds.saturating_sub(MONDAY) / WEEK * WEEK + MONDAY
-}
-
-fn now() -> Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
-}
-
 fn transaction_id(room: &str, key: &str) -> String {
     let mut hash = Blake2b512::new();
     hash.update((room.len() as u64).to_be_bytes());
@@ -332,9 +321,9 @@ impl Notifications {
 
     async fn poll<C: ChainData>(&self, society: &Society<C>, prefix: &str) -> Result<()> {
         let snapshot = society.reminder_snapshot().await?;
-        if self.store()?.challenge_thread(&self.room_id, snapshot.cycle)?.is_none() {
+        let Some(root) = self.store()?.challenge_thread(&self.room_id, snapshot.cycle)? else {
             return Ok(());
-        }
+        };
         let period = society.get_candidate_period().await?;
         let key = format!("period:{}:{:?}", snapshot.period_cycle, period.kind);
         if !self.store()?.notification_sent(&self.room_id, &key)? {
@@ -352,12 +341,11 @@ impl Notifications {
             );
             self.send(snapshot.cycle, &key, &body, &[]).await?;
         }
-        self.poll_poi(society, &snapshot, prefix, now()?).await?;
-        let root = self.active_poi_root(now()?)?;
-        let confirmed = match (snapshot.defender.as_deref(), root.as_deref()) {
-            (Some(address), Some(root)) => self.store()?
-                .media_poi_confirmed(&self.room_id, root, snapshot.cycle, address)?,
-            _ => false,
+        self.poll_poi(society, &snapshot, prefix).await?;
+        let confirmed = match snapshot.defender.as_deref() {
+            Some(address) => self.store()?
+                .media_poi_confirmed(&self.room_id, &root, snapshot.cycle, address)?,
+            None => false,
         };
         for reminder in due_reminders(&snapshot, confirmed) {
             let mut mentions = AccountMentions::default();
@@ -366,7 +354,6 @@ impl Notifications {
             let body = mentions.with_verification_hint(body, prefix);
             let _guard = self.sending.lock().await;
             // A confirmation can arrive while the account lookup is in flight.
-            let root = self.ensure_root_locked(prefix, now()?).await?;
             if matches!(reminder.kind, ReminderKind::DefenderPoi)
                 && self.store()?.media_poi_confirmed(&self.room_id, &root, snapshot.cycle, &reminder.address)?
             {
@@ -399,10 +386,6 @@ impl Notifications {
         Ok(())
     }
 
-    fn active_poi_root(&self, seconds: u64) -> Result<Option<String>> {
-        self.store()?.weekly_thread(&self.room_id, monday_start(seconds))
-    }
-
     async fn poi_accounts<C: ChainData>(society: &Society<C>, snapshot: &crate::models::ReminderSnapshot) -> Result<Vec<String>> {
         let mut addresses = society.get_candidate_addresses().await?;
         if let Some(defender) = &snapshot.defender
@@ -412,8 +395,8 @@ impl Notifications {
         Ok(addresses)
     }
 
-    async fn poll_poi<C: ChainData>(&self, society: &Society<C>, snapshot: &crate::models::ReminderSnapshot, prefix: &str, seconds: u64) -> Result<()> {
-        let Some(root) = self.active_poi_root(seconds)? else { return Ok(()); };
+    async fn poll_poi<C: ChainData>(&self, society: &Society<C>, snapshot: &crate::models::ReminderSnapshot, prefix: &str) -> Result<()> {
+        let Some(root) = self.store()?.challenge_thread(&self.room_id, snapshot.cycle)? else { return Ok(()); };
         for address in Self::poi_accounts(society, snapshot).await? {
             let mut mentions = AccountMentions::default();
             let account = Self::account(society, &address, &mut mentions).await?;
@@ -431,7 +414,7 @@ impl Notifications {
     }
 
     pub(crate) async fn handle_media<C: ChainData>(&self, society: &Society<C>, media: PoiMedia<'_>) -> Result<()> {
-        self.record_media(society, media, None, now()?).await?;
+        self.record_media(society, media, None).await?;
         Ok(())
     }
 
@@ -440,17 +423,17 @@ impl Notifications {
             return Ok("Invalid SS58 address.".to_owned());
         };
         let address = crate::ss58::encode_account_id(&account, 2);
-        if self.record_media(society, media, Some(&address), now()?).await? {
+        if self.record_media(society, media, Some(&address)).await? {
             Ok(format!("`{address}`: {POI_RECEIPT}"))
         } else {
             Ok("PoI not recorded: use media in the current round thread for a current defender or candidate. A known account's media must come from its linked Matrix ID.".to_owned())
         }
     }
 
-    async fn record_media<C: ChainData>(&self, society: &Society<C>, media: PoiMedia<'_>, explicit_address: Option<&str>, seconds: u64) -> Result<bool> {
+    async fn record_media<C: ChainData>(&self, society: &Society<C>, media: PoiMedia<'_>, explicit_address: Option<&str>) -> Result<bool> {
         let snapshot = society.reminder_snapshot().await?;
         let _guard = self.sending.lock().await;
-        if self.active_poi_root(seconds)?.as_deref() != Some(media.root) {
+        if self.store()?.challenge_thread(&self.room_id, snapshot.cycle)?.as_deref() != Some(media.root) {
             return Ok(false);
         }
         let mut recorded = false;
@@ -786,14 +769,15 @@ pub(crate) mod tests {
         let (matrix, requests) = mock_matrix(vec![]);
         let society = Society::new(PoiChain, OverrideStore::open(":memory:").unwrap());
         let store = society.notification_store();
-        let monday = 1_795_996_800;
-        store.lock().unwrap().set_weekly_thread("!room:test", monday, "$active").unwrap();
+        store.lock().unwrap().set_challenge_thread("!room:test", 7, "$active").unwrap();
+        store.lock().unwrap().set_challenge_thread("!room:test", 6, "$old").unwrap();
+        store.lock().unwrap().set_challenge_thread("!room:test", 8, "$next").unwrap();
         let notifications = Notifications::new(matrix, "!room:test".into(), store.clone());
-        for (sender, root) in [("@someone:test", "$active"), ("@defender:test", "$old")] {
-            assert!(!notifications.record_media(&society, PoiMedia { sender, root, event_id: "$media" }, None, monday).await.unwrap());
+        for (sender, root) in [("@someone:test", "$active"), ("@defender:test", "$old"), ("@defender:test", "$next")] {
+            assert!(!notifications.record_media(&society, PoiMedia { sender, root, event_id: "$media" }, None).await.unwrap());
         }
         for (sender, address) in [("@defender:test", "defender"), ("@candidate:test", "candidate")] {
-            assert!(notifications.record_media(&society, PoiMedia { sender, root: "$active", event_id: "$media" }, None, monday).await.unwrap());
+            assert!(notifications.record_media(&society, PoiMedia { sender, root: "$active", event_id: "$media" }, None).await.unwrap());
             let store = store.lock().unwrap();
             assert!(store.media_poi_confirmed("!room:test", "$active", 7, address).unwrap());
             assert!(!store.media_poi_confirmed("!room:test", "$active", 8, address).unwrap());
@@ -971,14 +955,13 @@ pub(crate) mod tests {
         let (matrix, _) = mock_matrix(vec![]);
         let society = Society::new(PoiChain, OverrideStore::open(":memory:").unwrap());
         let store = society.notification_store();
-        let monday = 1_795_996_800;
-        store.lock().unwrap().set_weekly_thread("!room:test", monday, "$active").unwrap();
+        store.lock().unwrap().set_challenge_thread("!room:test", 7, "$active").unwrap();
         let notifications = Notifications::new(matrix, "!room:test".into(), store.clone());
         let media = PoiMedia { sender: "@uploader:test", root: "$active", event_id: "$media" };
         for address in ["candidate", "defender", "outsider"] {
-            assert!(!notifications.record_media(&society, media, Some(address), monday).await.unwrap());
+            assert!(!notifications.record_media(&society, media, Some(address)).await.unwrap());
         }
-        assert!(notifications.record_media(&society, media, Some(UNLINKED), monday).await.unwrap());
+        assert!(notifications.record_media(&society, media, Some(UNLINKED)).await.unwrap());
         assert!(store.lock().unwrap().media_poi_confirmed("!room:test", "$active", 7, UNLINKED).unwrap());
     }
 
@@ -987,20 +970,19 @@ pub(crate) mod tests {
         let (matrix, requests) = mock_matrix(vec![(200, r#"{"event_id":"$reminder"}"#), (200, r#"{"event_id":"$unlinked"}"#), (200, r#"{"event_id":"$receipt"}"#)]);
         let society = Society::new(PoiChain, OverrideStore::open(":memory:").unwrap());
         let store = society.notification_store();
-        let monday = 1_795_996_800;
-        store.lock().unwrap().set_weekly_thread("!room:test", monday, "$active").unwrap();
+        store.lock().unwrap().set_challenge_thread("!room:test", 7, "$active").unwrap();
         let notifications = Notifications::new(matrix, "!room:test".into(), store.clone());
         let snapshot = society.reminder_snapshot().await.unwrap();
-        notifications.poll_poi(&society, &snapshot, "!", monday).await.unwrap();
+        notifications.poll_poi(&society, &snapshot, "!").await.unwrap();
         let reminder = requests.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(reminder.1["m.mentions"]["user_ids"], serde_json::json!(["@candidate:test"]));
         assert!(reminder.1["body"].as_str().unwrap().contains("proof of ink"));
         requests.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(notifications.record_media(&society, PoiMedia { sender: "@candidate:test", root: "$active", event_id: "$photo" }, None, monday).await.unwrap());
-        notifications.poll_poi(&society, &snapshot, "!", monday).await.unwrap();
+        assert!(notifications.record_media(&society, PoiMedia { sender: "@candidate:test", root: "$active", event_id: "$photo" }, None).await.unwrap());
+        notifications.poll_poi(&society, &snapshot, "!").await.unwrap();
         let receipt = requests.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(receipt.1["body"].as_str().unwrap().contains("media recorded"));
-        notifications.poll_poi(&society, &snapshot, "!", monday).await.unwrap();
+        notifications.poll_poi(&society, &snapshot, "!").await.unwrap();
         assert!(requests.try_recv().is_err());
     }
 
@@ -1012,15 +994,14 @@ pub(crate) mod tests {
         ]);
         let society = poi_test_society();
         let store = society.notification_store();
-        let monday = 1_795_996_800;
         {
             let store = store.lock().unwrap();
-            store.set_weekly_thread("!room:test", monday, "$active").unwrap();
+            store.set_challenge_thread("!room:test", 7, "$active").unwrap();
             store.set_imported_matrix_handle(UNLINKED, "@legacy:test").unwrap();
         }
         let notifications = Notifications::new(matrix, "!room:test".into(), store);
         let snapshot = society.reminder_snapshot().await.unwrap();
-        notifications.poll_poi(&society, &snapshot, "/society ", monday).await.unwrap();
+        notifications.poll_poi(&society, &snapshot, "/society ").await.unwrap();
         let verified = requests.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!verified.1["body"].as_str().unwrap().contains("unverified"));
         let legacy = requests.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1035,23 +1016,54 @@ pub(crate) mod tests {
         let (matrix, _) = mock_matrix(vec![]);
         let society = poi_test_society();
         let store = society.notification_store();
-        let monday = 1_795_996_800;
         {
             let store = store.lock().unwrap();
-            store.set_weekly_thread("!room:test", monday, "$active").unwrap();
+            store.set_challenge_thread("!room:test", 7, "$active").unwrap();
             store.set_imported_matrix_handle(UNLINKED, "@legacy:test").unwrap();
         }
         let notifications = Notifications::new(matrix, "!room:test".into(), store.clone());
         let media = PoiMedia { sender: "@legacy:test", root: "$active", event_id: "$photo" };
-        assert!(!notifications.record_media(&society, media, None, monday).await.unwrap());
+        assert!(!notifications.record_media(&society, media, None).await.unwrap());
         assert!(!store.lock().unwrap().media_poi_confirmed("!room:test", "$active", 7, UNLINKED).unwrap());
         store.lock().unwrap().set_matrix_handle(UNLINKED, "@verified:test").unwrap();
-        assert!(!notifications.record_media(&society, media, None, monday).await.unwrap());
+        assert!(!notifications.record_media(&society, media, None).await.unwrap());
         let verified = PoiMedia { sender: "@verified:test", ..media };
-        assert!(notifications.record_media(&society, verified, None, monday).await.unwrap());
+        assert!(notifications.record_media(&society, verified, None).await.unwrap());
         let mut mentions = AccountMentions::default();
         Notifications::account(&society, UNLINKED, &mut mentions).await.unwrap();
         assert_eq!(mentions.user_ids, ["@verified:test"]);
         assert!(mentions.unverified.is_empty());
+    }
+
+    #[tokio::test]
+    async fn poi_is_current_thread_defender_only_and_receipt_retries() {
+        let (matrix, requests) = mock_matrix(vec![(500, "{}"), (200, r#"{"event_id":"$receipt"}"#)]);
+        let society = poi_test_society();
+        let store = society.notification_store();
+        {
+            let store = store.lock().unwrap();
+            store.set_challenge_thread("!room:test", 7, "$active").unwrap();
+            for address in ["candidate", UNLINKED] {
+                store.mark_notification_sent("!room:test", &format!("candidate-poi:7:$active:{address}")).unwrap();
+            }
+        }
+        let notifications = Notifications::new(matrix.clone(), "!room:test".into(), store.clone());
+        for (sender, root) in [("@defender:test", "$old"), ("@someone:test", "$active")] {
+            assert!(!notifications.record_media(&society, PoiMedia { sender, root, event_id: "$media" }, None).await.unwrap());
+        }
+        let media = PoiMedia { sender: "@defender:test", root: "$active", event_id: "$media" };
+        assert!(notifications.record_media(&society, media, None).await.unwrap());
+        let snapshot = society.reminder_snapshot().await.unwrap();
+        assert!(notifications.poll_poi(&society, &snapshot, "!").await.is_err());
+        assert!(store.lock().unwrap().media_poi_confirmed("!room:test", "$active", 7, "defender").unwrap());
+        assert!(!store.lock().unwrap().notification_sent("!room:test", "poi-confirmed:7:$active:defender").unwrap());
+        let restarted = Notifications::new(matrix, "!room:test".into(), store);
+        restarted.poll_poi(&society, &snapshot, "!").await.unwrap();
+        restarted.poll_poi(&society, &snapshot, "!").await.unwrap();
+        let first = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let retry = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first, retry);
+        assert_eq!(retry.1["m.relates_to"]["event_id"], "$active");
+        assert!(requests.try_recv().is_err());
     }
 }
