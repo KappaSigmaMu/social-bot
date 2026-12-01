@@ -80,6 +80,54 @@ pub struct Tally {
     pub rejections: u64,
 }
 
+impl Tally {
+    pub fn clear_approval(&self) -> bool {
+        u128::from(self.approvals) >= (2 * u128::from(self.rejections)).max(1)
+    }
+
+    pub fn clear_rejection(&self) -> bool {
+        u128::from(self.rejections) >= (2 * u128::from(self.approvals)).max(1)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoteSummary {
+    pub tally: Tally,
+    pub voters: u64,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeeklyCandidate {
+    pub address: String,
+    pub round: u64,
+    pub tally: Tally,
+    pub skeptic_vote: Option<bool>,
+    pub skeptic_struck: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeeklyDefender {
+    pub address: String,
+    pub skeptic: String,
+    pub self_voted: bool,
+    pub skeptic_vote: Option<bool>,
+    pub tally: Tally,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeeklySnapshot {
+    pub block_number: u64,
+    pub cycle: u64,
+    pub round: u64,
+    pub challenge_period: u64,
+    pub next_challenge: u64,
+    pub voting: bool,
+    pub candidate_skeptic: Option<String>,
+    pub candidates: Vec<WeeklyCandidate>,
+    pub defender: Option<WeeklyDefender>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub address_or_handle: String,
@@ -97,6 +145,10 @@ pub struct Bid {
 pub enum SocietyEventKind {
     Bid,
     Unbid,
+    Vouch,
+    Unvouch,
+    AutoUnbid,
+    ChallengeResult,
     CandidateVote,
     DefenderVote,
     Inducted,
@@ -122,6 +174,30 @@ pub enum SocietyEvent {
         id: SocietyEventId,
         block_number: u64,
         address: String,
+    },
+    Vouch {
+        id: SocietyEventId,
+        block_number: u64,
+        address: String,
+        voucher: String,
+        bid_plancks: u128,
+    },
+    Unvouch {
+        id: SocietyEventId,
+        block_number: u64,
+        address: String,
+    },
+    AutoUnbid {
+        id: SocietyEventId,
+        block_number: u64,
+        address: String,
+    },
+    ChallengeResult {
+        id: SocietyEventId,
+        block_number: u64,
+        defender: String,
+        summary: VoteSummary,
+        suspended: bool,
     },
     CandidateVote {
         id: SocietyEventId,
@@ -154,6 +230,10 @@ impl SocietyEvent {
         match self {
             Self::Bid { id, .. }
             | Self::Unbid { id, .. }
+            | Self::Vouch { id, .. }
+            | Self::Unvouch { id, .. }
+            | Self::AutoUnbid { id, .. }
+            | Self::ChallengeResult { id, .. }
             | Self::CandidateVote { id, .. }
             | Self::DefenderVote { id, .. }
             | Self::Inducted { id, .. }

@@ -2,7 +2,7 @@ use crate::chain::{ChainData, Society, SubxtKusama};
 use crate::matrix::MatrixClient;
 use crate::messages;
 use crate::models::{Bid, CandidatePeriodKind, SocietyEvent, SocietyEventKind};
-use crate::reminders::{ReminderKind, due_reminders};
+use crate::reminders::{ReminderKind, due_reminders, due_weekly_reminders};
 use crate::store::OverrideStore;
 use anyhow::{Result, anyhow};
 use blake2::{Blake2b512, Digest};
@@ -45,6 +45,10 @@ fn event_key(event: &SocietyEvent) -> String {
     let kind = match id.kind {
         SocietyEventKind::Bid => "bid",
         SocietyEventKind::Unbid => "unbid",
+        SocietyEventKind::Vouch => "vouch",
+        SocietyEventKind::Unvouch => "unvouch",
+        SocietyEventKind::AutoUnbid => "auto-unbid",
+        SocietyEventKind::ChallengeResult => "challenge-result",
         SocietyEventKind::CandidateVote => "candidate-vote",
         SocietyEventKind::DefenderVote => "defender-vote",
         SocietyEventKind::Inducted => "inducted",
@@ -143,10 +147,10 @@ impl Notifications {
         {
             mentions.push(handle.clone());
         }
-        Ok(messages::format_address_with_handle(
-            address,
-            handle.as_deref(),
-        ))
+        Ok(match handle.as_deref() {
+            Some(handle) => messages::format_address_with_handle(address, Some(handle)),
+            None => format!("{address} (link your Matrix handle with !set_address)"),
+        })
     }
 
     pub async fn announce_event<C: ChainData>(
@@ -160,7 +164,7 @@ impl Notifications {
             return Ok(());
         }
         let mut mentions = Vec::new();
-        let body = match event {
+        let mut body = match event {
             SocietyEvent::Bid {
                 block_number,
                 address,
@@ -181,6 +185,28 @@ impl Notifications {
                 *block_number,
                 &Self::account(society, address, &mut mentions).await?,
             ),
+            SocietyEvent::Vouch { block_number, address, voucher, bid_plancks, .. } => {
+                messages::vouch_message(
+                    *block_number,
+                    &Self::account(society, address, &mut mentions).await?,
+                    &Self::account(society, voucher, &mut mentions).await?,
+                    *bid_plancks,
+                )
+            }
+            SocietyEvent::Unvouch { block_number, address, .. } => messages::unvouch_message(
+                *block_number, &Self::account(society, address, &mut mentions).await?,
+            ),
+            SocietyEvent::AutoUnbid { block_number, address, .. } => messages::auto_unbid_message(
+                *block_number, &Self::account(society, address, &mut mentions).await?,
+            ),
+            SocietyEvent::ChallengeResult { block_number, defender, summary, suspended, .. } => {
+                messages::challenge_result_message(
+                    *block_number,
+                    &Self::account(society, defender, &mut mentions).await?,
+                    summary,
+                    *suspended,
+                )
+            }
             SocietyEvent::CandidateVote {
                 block_number,
                 voter,
@@ -228,6 +254,15 @@ impl Notifications {
                 &Self::account(society, address, &mut mentions).await?,
             ),
         };
+        if matches!(event, SocietyEvent::CandidateVote { .. } | SocietyEvent::DefenderVote { .. }) {
+            let summary = society.vote_summary(event).await?;
+            body.push_str(&messages::vote_summary_message(
+                &summary, matches!(event, SocietyEvent::DefenderVote { .. }),
+            ));
+        }
+        if !matches!(event, SocietyEvent::Inducted { .. } | SocietyEvent::CandidateRemoved { .. }) {
+            mentions.clear();
+        }
         self.send(prefix, &key, &body, &mentions).await
     }
 
@@ -288,12 +323,7 @@ impl Notifications {
         for reminder in due_reminders(&snapshot, confirmed) {
             let mut mentions = Vec::new();
             let account = Self::account(society, &reminder.address, &mut mentions).await?;
-            let body = match reminder.kind {
-                ReminderKind::DefenderPoi => messages::defender_poi_reminder_message(&account),
-                ReminderKind::CandidateExpiry => {
-                    messages::candidate_expiry_reminder_message(&account)
-                }
-            };
+            let body = messages::weekly_reminder_message(&reminder.kind, &account);
             let _guard = self.sending.lock().await;
             // A confirmation can arrive while the account lookup is in flight.
             if matches!(reminder.kind, ReminderKind::DefenderPoi)
@@ -306,6 +336,26 @@ impl Notifications {
             let root = self.ensure_root_locked(prefix, now()?).await?;
             self.send_locked(&root, &reminder.key, &body, &mentions)
                 .await?;
+        }
+        let weekly = society.weekly_snapshot().await?;
+        self.send_weekly_reminders(society, prefix, &weekly).await?;
+        Ok(())
+    }
+
+    async fn send_weekly_reminders<C: ChainData>(
+        &self,
+        society: &Society<C>,
+        prefix: &str,
+        snapshot: &crate::models::WeeklySnapshot,
+    ) -> Result<()> {
+        for reminder in due_weekly_reminders(snapshot) {
+            if self.store()?.notification_sent(&self.room_id, &reminder.key)? {
+                continue;
+            }
+            let mut mentions = Vec::new();
+            let account = Self::account(society, &reminder.address, &mut mentions).await?;
+            let body = messages::weekly_reminder_message(&reminder.kind, &account);
+            self.send(prefix, &reminder.key, &body, &mentions).await?;
         }
         Ok(())
     }
@@ -768,6 +818,100 @@ mod tests {
         assert_eq!(inducted["m.relates_to"]["rel_type"], "m.thread");
         assert!(removed["body"].as_str().unwrap().contains("removed without membership"));
         assert_eq!(removed["m.relates_to"]["event_id"], "$root");
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn weekly_reminders_tag_accounts_and_survive_restart() {
+        use crate::chain::tests::FakeChain;
+        let (matrix, requests) = mock_matrix(vec![
+            (200, r#"{"event_id":"$root"}"#),
+            (200, r#"{"event_id":"$claim"}"#),
+            (200, r#"{"event_id":"$candidate-skeptic"}"#),
+            (200, r#"{"event_id":"$self-vote"}"#),
+            (200, r#"{"event_id":"$defender-skeptic"}"#),
+            (200, r#"{"event_id":"$claim-next-round"}"#),
+        ]);
+        let mut chain = FakeChain::default();
+        for address in ["candidate-skeptic", "defender", "defender-skeptic"] {
+            chain.identities.insert(address.into(), format!("@{address}:test"));
+        }
+        let society = Society::new(chain, OverrideStore::open(":memory:").unwrap());
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let notifications = Notifications::new(matrix.clone(), "!room:test".into(),
+            Arc::new(Mutex::new(OverrideStore::open(db.path()).unwrap())));
+        let mut snapshot = crate::reminders::tests::weekly_snapshot(1_600);
+        let mut old = snapshot.candidates[0].clone();
+        old.address = "unclaimed".into();
+        old.round -= 1;
+        snapshot.candidates.push(old);
+        notifications.send_weekly_reminders(&society, "!", &snapshot).await.unwrap();
+        drop(notifications);
+        let restarted = Notifications::new(matrix, "!room:test".into(),
+            Arc::new(Mutex::new(OverrideStore::open(db.path()).unwrap())));
+        restarted.send_weekly_reminders(&society, "!", &snapshot).await.unwrap();
+        requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let claim = requests.recv_timeout(Duration::from_secs(5)).unwrap().1;
+        assert!(claim["body"].as_str().unwrap().contains("unclaimed"));
+        assert!(claim["body"].as_str().unwrap().contains("!set_address"));
+        assert_eq!(claim["m.mentions"]["user_ids"], serde_json::json!([]));
+        for address in ["candidate-skeptic", "defender", "defender-skeptic"] {
+            let message = requests.recv_timeout(Duration::from_secs(5)).unwrap().1;
+            assert_eq!(message["m.mentions"]["user_ids"], serde_json::json!([format!("@{address}:test")]));
+            assert!(message["formatted_body"].as_str().unwrap().contains("https://matrix.to/#/"));
+            assert_eq!(message["m.relates_to"]["event_id"], "$root");
+        }
+        assert!(requests.try_recv().is_err());
+        snapshot.cycle += 1;
+        snapshot.round += 1;
+        snapshot.block_number = 1_700;
+        snapshot.candidates.remove(0);
+        restarted.send_weekly_reminders(&society, "!", &snapshot).await.unwrap();
+        let rollover = requests.recv_timeout(Duration::from_secs(5)).unwrap().1;
+        assert!(rollover["body"].as_str().unwrap().contains("Claim open"));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn weekly_events_post_without_pings_and_votes_include_tallies() {
+        use crate::chain::tests::FakeChain;
+        use crate::models::{SocietyEventId, Tally, VoteSummary};
+        let (matrix, requests) = mock_matrix(vec![(200, r#"{"event_id":"$event"}"#); 7]);
+        let summary = VoteSummary { tally: Tally { approvals: 9, rejections: 4 }, voters: 2, active: true };
+        let mut chain = FakeChain::default();
+        chain.vote_summary = Some(summary.clone());
+        chain.identities.insert("candidate".into(), "@candidate:test".into());
+        let society = Society::new(chain, OverrideStore::open(":memory:").unwrap());
+        let notifications = Notifications::new(matrix, "!room:test".into(), society.notification_store());
+        let id = |kind| SocietyEventId { block_hash: [1; 32], event_index: 2, kind };
+        let events = [
+            SocietyEvent::Vouch { id: id(SocietyEventKind::Vouch), block_number: 42,
+                address: "candidate".into(), voucher: "voucher".into(), bid_plancks: 1_500_000_000_000 },
+            SocietyEvent::Unvouch { id: id(SocietyEventKind::Unvouch), block_number: 42, address: "candidate".into() },
+            SocietyEvent::AutoUnbid { id: id(SocietyEventKind::AutoUnbid), block_number: 42, address: "candidate".into() },
+            SocietyEvent::ChallengeResult { id: id(SocietyEventKind::ChallengeResult), block_number: 42,
+                defender: "defender".into(), summary: summary.clone(), suspended: false },
+            SocietyEvent::CandidateVote { id: id(SocietyEventKind::CandidateVote), block_number: 42,
+                voter: "voter".into(), candidate: "candidate".into(), approve: true },
+            SocietyEvent::DefenderVote { id: id(SocietyEventKind::DefenderVote), block_number: 42,
+                voter: "voter".into(), defender: Some("defender".into()), approve: false },
+        ];
+        for event in &events {
+            notifications.announce_event(&society, "!", event).await.unwrap();
+            notifications.announce_event(&society, "!", event).await.unwrap();
+        }
+        requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        for title in ["Vouched bid", "Withdrawn vouch", "Automatically removed bid", "Challenge result", "Candidate vote", "Defender vote"] {
+            let message = requests.recv_timeout(Duration::from_secs(5)).unwrap().1;
+            let body = message["body"].as_str().unwrap();
+            assert!(body.contains(title));
+            assert_eq!(message["m.mentions"]["user_ids"], serde_json::json!([]));
+            assert_eq!(message["m.relates_to"]["rel_type"], "m.thread");
+            if title.ends_with("vote") {
+                assert!(body.contains("9 approve / 4 reject weighted points; 2 distinct voters"));
+                assert!(body.contains("Status:"));
+            }
+        }
         assert!(requests.try_recv().is_err());
     }
 }

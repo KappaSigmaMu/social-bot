@@ -1,4 +1,4 @@
-use crate::models::ReminderSnapshot;
+use crate::models::{ReminderSnapshot, WeeklySnapshot};
 
 // ReminderSnapshot uses six-second relay-chain block numbers.
 const REMINDER_WINDOW_BLOCKS: u64 = 24 * 60 * 60 / 6;
@@ -7,6 +7,10 @@ const REMINDER_WINDOW_BLOCKS: u64 = 24 * 60 * 60 / 6;
 pub enum ReminderKind {
     DefenderPoi,
     CandidateExpiry,
+    ClaimOpen,
+    DefenderSelfVote,
+    CandidateSkeptic,
+    DefenderSkeptic,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,10 +53,174 @@ pub fn due_reminders(snapshot: &ReminderSnapshot, confirmed_defender: bool) -> V
     reminders
 }
 
+pub fn due_weekly_reminders(snapshot: &WeeklySnapshot) -> Vec<Reminder> {
+    let mut reminders = Vec::new();
+    let rotation = snapshot.next_challenge.saturating_sub(snapshot.challenge_period);
+    let on_day = |day: u64| {
+        let offset = (u128::from(snapshot.challenge_period) * u128::from(day) / 7) as u64;
+        snapshot.block_number.saturating_sub(rotation) >= offset
+            && snapshot.block_number >= rotation
+            && snapshot.block_number < snapshot.next_challenge
+    };
+    for candidate in &snapshot.candidates {
+        if candidate.tally.clear_approval()
+            && (candidate.round < snapshot.round || !snapshot.voting)
+        {
+            reminders.push(Reminder {
+                key: format!("claim-open:{}:{}:{}", snapshot.cycle, candidate.round, candidate.address),
+                address: candidate.address.clone(),
+                kind: ReminderKind::ClaimOpen,
+            });
+        }
+    }
+    if on_day(4) && snapshot.voting
+        && snapshot.candidates.iter().any(|candidate| {
+            candidate.round == snapshot.round && !candidate.skeptic_struck
+                && match candidate.skeptic_vote {
+                    None => true,
+                    Some(true) => candidate.tally.clear_rejection(),
+                    Some(false) => candidate.tally.clear_approval(),
+                }
+        })
+        && let Some(skeptic) = &snapshot.candidate_skeptic
+    {
+        reminders.push(Reminder {
+            key: format!("candidate-skeptic:{}:{}:{skeptic}", snapshot.cycle, snapshot.round),
+            address: skeptic.clone(),
+            kind: ReminderKind::CandidateSkeptic,
+        });
+    }
+    if on_day(6) && let Some(defender) = &snapshot.defender {
+        if !defender.self_voted {
+            reminders.push(Reminder {
+                key: format!("defender-self-vote:{}:{}", snapshot.cycle, defender.address),
+                address: defender.address.clone(),
+                kind: ReminderKind::DefenderSelfVote,
+            });
+        }
+        let skeptic_at_risk = match defender.skeptic_vote {
+            None => true,
+            Some(true) => defender.tally.rejections > defender.tally.approvals,
+            Some(false) => defender.tally.approvals > defender.tally.rejections,
+        };
+        if skeptic_at_risk {
+            reminders.push(Reminder {
+                key: format!("defender-skeptic:{}:{}", snapshot.cycle, defender.skeptic),
+                address: defender.skeptic.clone(),
+                kind: ReminderKind::DefenderSkeptic,
+            });
+        }
+    }
+    reminders
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::models::ReminderCandidate;
+
+    pub fn weekly_snapshot(block_number: u64) -> WeeklySnapshot {
+        use crate::models::{Tally, WeeklyCandidate, WeeklyDefender};
+        WeeklySnapshot {
+            block_number,
+            cycle: 7,
+            round: 11,
+            challenge_period: 700,
+            next_challenge: 1_700,
+            voting: true,
+            candidate_skeptic: Some("candidate-skeptic".into()),
+            candidates: vec![WeeklyCandidate {
+                address: "candidate".into(),
+                round: 11,
+                tally: Tally { approvals: 9, rejections: 4 },
+                skeptic_vote: None,
+                skeptic_struck: false,
+            }],
+            defender: Some(WeeklyDefender {
+                address: "defender".into(),
+                skeptic: "defender-skeptic".into(),
+                self_voted: false,
+                skeptic_vote: None,
+                tally: Tally { approvals: 0, rejections: 0 },
+            }),
+        }
+    }
+
+    #[test]
+    fn skeptic_and_self_vote_days_follow_challenge_blocks() {
+        for (block, expected) in [
+            (1_399, vec![]),
+            (1_400, vec![ReminderKind::CandidateSkeptic]),
+            (1_599, vec![ReminderKind::CandidateSkeptic]),
+            (1_600, vec![ReminderKind::CandidateSkeptic, ReminderKind::DefenderSelfVote, ReminderKind::DefenderSkeptic]),
+            (1_699, vec![ReminderKind::CandidateSkeptic, ReminderKind::DefenderSelfVote, ReminderKind::DefenderSkeptic]),
+            (1_700, vec![]),
+        ] {
+            let kinds: Vec<_> = due_weekly_reminders(&weekly_snapshot(block))
+                .into_iter().map(|reminder| reminder.kind).collect();
+            assert_eq!(kinds, expected, "block {block}");
+        }
+        let mut snapshot = weekly_snapshot(1_400);
+        snapshot.challenge_period = 1_400;
+        snapshot.next_challenge = 2_400;
+        assert!(due_weekly_reminders(&snapshot).is_empty());
+        snapshot.block_number = 1_800;
+        assert_eq!(due_weekly_reminders(&snapshot)[0].kind, ReminderKind::CandidateSkeptic);
+    }
+
+    #[test]
+    fn claim_opens_only_after_voting_for_clear_approvals_and_rolls_over() {
+        let mut snapshot = weekly_snapshot(1_399);
+        assert!(due_weekly_reminders(&snapshot).is_empty());
+        snapshot.voting = false;
+        let first = due_weekly_reminders(&snapshot);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].kind, ReminderKind::ClaimOpen);
+        snapshot.block_number += 1;
+        assert_eq!(first, due_weekly_reminders(&snapshot));
+        snapshot.cycle += 1;
+        snapshot.round += 1;
+        snapshot.voting = true;
+        let next = due_weekly_reminders(&snapshot);
+        assert_eq!(next.len(), 1);
+        assert_ne!(first[0].key, next[0].key);
+        for (approvals, rejections) in [(0, 0), (1, 1), (7, 4), (0, 1)] {
+            snapshot.candidates[0].tally = crate::models::Tally { approvals, rejections };
+            assert!(due_weekly_reminders(&snapshot).is_empty());
+        }
+        snapshot.candidates[0].tally = crate::models::Tally { approvals: 8, rejections: 4 };
+        assert_eq!(due_weekly_reminders(&snapshot)[0].kind, ReminderKind::ClaimOpen);
+    }
+
+    #[test]
+    fn votes_suppress_reminders_unless_skeptic_is_against_outcome() {
+        let mut snapshot = weekly_snapshot(1_600);
+        snapshot.candidates[0].skeptic_vote = Some(true);
+        let defender = snapshot.defender.as_mut().unwrap();
+        defender.self_voted = true;
+        defender.skeptic_vote = Some(false);
+        assert!(due_weekly_reminders(&snapshot).is_empty());
+        snapshot.candidates[0].skeptic_vote = Some(false);
+        snapshot.defender.as_mut().unwrap().tally.approvals = 1;
+        let reminders = due_weekly_reminders(&snapshot);
+        assert_eq!(reminders.len(), 2);
+        assert_eq!(reminders[0].kind, ReminderKind::CandidateSkeptic);
+        assert_eq!(reminders[1].kind, ReminderKind::DefenderSkeptic);
+        snapshot.candidates[0].skeptic_struck = true;
+        assert_eq!(due_weekly_reminders(&snapshot).len(), 1);
+        snapshot.defender = None;
+        assert!(due_weekly_reminders(&snapshot).is_empty());
+    }
+
+    #[test]
+    fn no_candidate_skeptic_warning_after_voting_or_without_current_candidates() {
+        let mut snapshot = weekly_snapshot(1_400);
+        snapshot.voting = false;
+        assert!(due_weekly_reminders(&snapshot).iter().all(|r| r.kind != ReminderKind::CandidateSkeptic));
+        snapshot.voting = true;
+        snapshot.candidates.clear();
+        assert!(due_weekly_reminders(&snapshot).is_empty());
+    }
 
     fn snapshot(current: u64, deadline: u64) -> ReminderSnapshot {
         ReminderSnapshot {

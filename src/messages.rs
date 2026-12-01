@@ -177,6 +177,92 @@ pub fn unbid_message(block_number: u64, address_or_handle: &str) -> String {
     format!("**Withdrawn bid** (block {block_number})\n· `{address_or_handle}`\n")
 }
 
+pub fn vouch_message(block: u64, candidate: &str, voucher: &str, bid_plancks: u128) -> String {
+    format!(
+        "**Vouched bid** (block {block})\n· Candidate: `{candidate}` — {} KSM\n· Voucher: `{voucher}`\n",
+        format_ksm(bid_plancks)
+    )
+}
+
+pub fn unvouch_message(block: u64, candidate: &str) -> String {
+    format!("**Withdrawn vouch** (block {block})\n· `{candidate}`: the voucher withdrew this bid.\n")
+}
+
+pub fn auto_unbid_message(block: u64, candidate: &str) -> String {
+    format!("**Automatically removed bid** (block {block})\n· `{candidate}`: the bid queue exceeded its limit.\n")
+}
+
+pub fn vote_summary_message(summary: &crate::models::VoteSummary, defender: bool) -> String {
+    let tally = &summary.tally;
+    let status = if !summary.active {
+        "closed; remaining vote records may have been cleaned, so this is not a final result"
+    } else if defender {
+        if tally.approvals > tally.rejections {
+            "passing"
+        } else {
+            "failing (ties, including 0–0, fail)"
+        }
+    } else if tally.clear_approval() {
+        "clearly approved"
+    } else if tally.clear_rejection() {
+        "clearly rejected"
+    } else {
+        "undecided"
+    };
+    let label = if summary.active { "Finalized end-of-block tally" } else { "Remaining stored tally" };
+    format!(
+        "· {label}: {} approve / {} reject weighted points; {} distinct voters.\n\
+         · Status: {status}. Vote weight is (rank + 1)²; weighted points are not a voter quorum.\n",
+        tally.approvals, tally.rejections, summary.voters
+    )
+}
+
+pub fn challenge_result_message(
+    block: u64,
+    defender: &str,
+    summary: &crate::models::VoteSummary,
+    suspended: bool,
+) -> String {
+    let outcome = if summary.tally.approvals > summary.tally.rejections {
+        "passed"
+    } else if suspended {
+        "failed and was suspended"
+    } else {
+        "failed; no suspension recorded (the Head and Founder are exempt)"
+    };
+    format!(
+        "**Challenge result** (rotation block {block})\n· `{defender}` {outcome}.\n\
+         · Final tally: {} approve / {} reject weighted points; {} distinct voters.\n",
+        summary.tally.approvals, summary.tally.rejections, summary.voters
+    )
+}
+
+pub fn weekly_reminder_message(kind: &crate::reminders::ReminderKind, account: &str) -> String {
+    use crate::reminders::ReminderKind;
+    match kind {
+        ReminderKind::ClaimOpen => format!(
+            "**Claim open**\n`{account}`: voting has ended and your candidacy is clearly approved. \
+             You can call `claim_membership`. There is no claim deadline; unclaimed approvals \
+             will be reminded in the next round thread."
+        ),
+        ReminderKind::DefenderSelfVote => format!(
+            "**Defender self-vote reminder — day 6**\n`{account}`: no self-vote is recorded for \
+             this challenge. Cast your defender vote before rotation. A tie, including 0–0, \
+             fails the challenge and can suspend your membership."
+        ),
+        ReminderKind::CandidateSkeptic => format!(
+            "**Candidate skeptic reminder — day 4**\n`{account}`: a candidate vote is missing or \
+             against a clear outcome. Review your votes before voting ends; either can earn a strike."
+        ),
+        ReminderKind::DefenderSkeptic => format!(
+            "**Defender skeptic reminder — day 6**\n`{account}`: your defender vote is missing or \
+             against the current majority. Review it before rotation; either can earn a strike."
+        ),
+        ReminderKind::DefenderPoi => defender_poi_reminder_message(account),
+        ReminderKind::CandidateExpiry => candidate_expiry_reminder_message(account),
+    }
+}
+
 pub fn weekly_thread_message(week_start_unix: u64, prefix: &str) -> String {
     format!(
         "**Weekly Society updates**\n\
@@ -569,5 +655,84 @@ mod tests {
 
         assert!(message.contains("· Status: member"));
         assert!(!message.contains("Roles"));
+    }
+}
+
+#[cfg(test)]
+mod weekly_tests {
+    use super::*;
+    use crate::models::{Tally, VoteSummary};
+    use crate::reminders::ReminderKind;
+
+    #[test]
+    fn bid_updates_explain_vouch_and_withdrawal_reasons() {
+        let vouch = vouch_message(42, "candidate", "voucher", 1_500_000_000_000);
+        assert!(vouch.contains("Candidate: `candidate` — 1.5 KSM"));
+        assert!(vouch.contains("Voucher: `voucher`"));
+        assert!(unvouch_message(42, "candidate").contains("voucher withdrew this bid"));
+        assert!(auto_unbid_message(42, "candidate").contains("bid queue exceeded its limit"));
+    }
+
+    #[test]
+    fn vote_status_uses_weighted_thresholds_without_claiming_quorum() {
+        for (approvals, rejections, status) in [
+            (0, 0, "undecided"), (7, 4, "undecided"),
+            (8, 4, "clearly approved"), (4, 8, "clearly rejected"),
+        ] {
+            let summary = VoteSummary { tally: Tally { approvals, rejections }, voters: 3, active: true };
+            let message = vote_summary_message(&summary, false);
+            assert!(message.contains(&format!("Status: {status}")));
+            assert!(message.contains("3 distinct voters"));
+            assert!(message.contains("not a voter quorum"));
+            assert!(message.contains(&format!("{approvals} approve / {rejections} reject weighted")));
+        }
+        for (approvals, rejections, status) in [(0, 0, "failing"), (4, 4, "failing"), (5, 4, "passing")] {
+            let summary = VoteSummary { tally: Tally { approvals, rejections }, voters: 2, active: true };
+            assert!(vote_summary_message(&summary, true).contains(&format!("Status: {status}")));
+        }
+    }
+
+    #[test]
+    fn challenge_result_reports_zero_vote_failure_and_actual_suspension() {
+        let mut summary = VoteSummary { tally: Tally { approvals: 0, rejections: 0 }, voters: 0, active: true };
+        let message = challenge_result_message(42, "defender", &summary, true);
+        assert!(message.contains("rotation block 42"));
+        assert!(message.contains("`defender` failed and was suspended"));
+        assert!(message.contains("0 distinct voters"));
+        assert!(challenge_result_message(42, "defender", &summary, false).contains("no suspension recorded"));
+        summary.tally.approvals = 1;
+        summary.voters = 1;
+        assert!(challenge_result_message(42, "defender", &summary, false).contains("`defender` passed"));
+    }
+
+    #[test]
+    fn ended_votes_never_report_cleaned_records_as_a_final_result() {
+        let summary = VoteSummary {
+            tally: Tally { approvals: 0, rejections: 0 }, voters: 0, active: false,
+        };
+        for defender in [false, true] {
+            let message = vote_summary_message(&summary, defender);
+            assert!(message.contains("Remaining stored tally"));
+            assert!(message.contains("Status: closed"));
+            assert!(message.contains("not a final result"));
+            assert!(!message.contains("Status: failing"));
+            assert!(!message.contains("Status: undecided"));
+        }
+    }
+
+    #[test]
+    fn reminders_explain_actions_and_claim_has_no_deadline() {
+        let claim = weekly_reminder_message(&ReminderKind::ClaimOpen, "candidate");
+        assert!(claim.contains("`candidate`"));
+        assert!(claim.contains("`claim_membership`"));
+        assert!(claim.contains("no claim deadline"));
+        let defender = weekly_reminder_message(&ReminderKind::DefenderSelfVote, "defender");
+        assert!(defender.contains("0–0"));
+        assert!(defender.contains("suspend your membership"));
+        for kind in [ReminderKind::CandidateSkeptic, ReminderKind::DefenderSkeptic] {
+            let message = weekly_reminder_message(&kind, "skeptic");
+            assert!(message.contains("`skeptic`"));
+            assert!(message.contains("strike"));
+        }
     }
 }

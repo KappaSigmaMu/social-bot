@@ -18,7 +18,10 @@ Commands use `!` by default; set `PREFIX` to change it.
 
 The bot creates a weekly root at startup and checks for rollover every 60 seconds.
 Weeks start Monday at 00:00 UTC. The root is the only top-level automatic post.
-Bid, unbid, candidate-vote, defender-vote, and period-transition announcements appear as thread replies.
+Bid, vouch, unbid, unvouch, automatic bid removal, votes, challenge results, and period changes appear as thread replies.
+Bid and vote updates do not ping participants.
+Vote posts include finalized end-of-block weighted totals, distinct voter counts, and approval status.
+Each vote weighs `(rank + 1)²`; weighted totals are not a voter quorum.
 Command replies also stay in their originating thread.
 
 Only finalized blocks produce event announcements; unfinalized forks produce none.
@@ -37,8 +40,15 @@ Candidate reminders require at least one rejection vote and at least twice as ma
 They warn before `RoundCount > candidacy.round + 1` permits `drop_candidate`; removal is not automatic.
 Already-droppable candidacies receive no reminder.
 Approved candidacies do not expire and receive no expiry or claim-deadline reminders.
-Linked Matrix accounts receive explicit mentions; unlinked accounts appear as account text.
+Linked accounts receive Matrix mentions and `matrix.to` links; unlinked accounts see their address and a `!set_address` hint.
 PoI confirmations follow `ChallengeRoundCount`, independently of calendar weeks.
+
+Approved candidates receive a claim-open reminder after voting ends.
+There is no claim deadline; unclaimed approvals receive another reminder in the next challenge round.
+On day 4, candidate skeptics receive reminders for missing votes or votes against a clear outcome.
+On day 6, defenders without a self-vote and defender skeptics at risk of a strike receive reminders.
+A day is `ChallengePeriod / 7` blocks after rotation, not elapsed wall-clock time.
+Sent markers persist across restarts; vote reminders stop when voting closes or the challenge rotates.
 
 ### Confirm PoI as a self-report
 
