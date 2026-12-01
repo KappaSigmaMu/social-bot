@@ -138,13 +138,17 @@ def send_command(body, thread_root=None):
     return before, event["event_id"]
 
 
-def wait_for_new_response(after_count, predicate, label):
+def wait_for_new_response(after_count, predicate, label, reply_to=None):
     deadline = time.time() + 180
     last_messages = []
     while time.time() < deadline:
         current = messages()
         last_messages = current
         for message in current[after_count:]:
+            if reply_to is not None:
+                relation = message["content"].get("m.relates_to", {})
+                if relation.get("m.in_reply_to", {}).get("event_id") != reply_to:
+                    continue
             body = message["body"]
             if body.startswith("Error:"):
                 raise AssertionError(f"{label}: bot returned error: {body}")
@@ -157,7 +161,7 @@ def wait_for_new_response(after_count, predicate, label):
 
 def assert_command(label, command, predicate, thread_root=None):
     offset, event_id = send_command(command, thread_root)
-    message = wait_for_new_response(offset, predicate, label)
+    message = wait_for_new_response(offset, predicate, label, reply_to=event_id)
     relation = message["content"].get("m.relates_to", {})
     assert relation.get("m.in_reply_to", {}).get("event_id") == event_id, message
     if thread_root is None:
@@ -308,8 +312,7 @@ def main():
 
     second = rotate(8)
     assert second["event_id"] != root["event_id"]
-    offset, _ = send_command("!period", second["event_id"])
-    wait_for_new_response(offset, contains_all("Voting", "Challenge"), "new rotation period summary")
+    assert_command("new rotation period summary", "!period", contains_all("Voting", "Challenge"), second["event_id"])
     wait_for_new_response(
         rotation_offset, contains_all("New voting period started"), "second rotation digest"
     )
