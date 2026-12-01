@@ -688,4 +688,19 @@ mod tests {
         assert!(line.starts_with("PUT /_matrix/client/v3/rooms/%21dm%3Atest/send/m.room.message/"));
         assert_eq!(payload["m.relates_to"]["m.in_reply_to"]["event_id"], "$q");
     }
+
+    #[tokio::test]
+    async fn invited_dm_requires_member_counts_before_answering() {
+        let mut dm = dm();
+        let society = society();
+        assert_eq!(
+            dm.plan(&rooms(invite("!first:test", ALICE, true, "invite")), false, "!", &society).await,
+            [Action::Join("!first:test".into())],
+        );
+        let mut first = joined("!first:test", json!([]), json!([text("$first", ALICE, "!ping")]));
+        first["join"]["!first:test"].as_object_mut().unwrap().remove("summary");
+        assert!(dm.plan(&rooms(first), false, "!", &society).await.is_empty());
+        let actions = messages(&mut dm, &society, "!first:test", json!([text("$with-counts", ALICE, "!ping")])).await;
+        assert!(sent(&actions)[0].starts_with("Pong"));
+    }
 }
