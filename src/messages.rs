@@ -33,7 +33,10 @@ pub fn period_message(
 ) -> String {
     let mut message = String::new();
     if new_period {
-        message.push_str("**New voting period started**\n\n");
+        message.push_str(match candidate_period.kind {
+            CandidatePeriodKind::Voting => "**New voting period started**\n\n",
+            CandidatePeriodKind::Claim => "**New claim period started**\n\n",
+        });
     }
 
     match candidate_period.kind {
@@ -177,13 +180,13 @@ pub fn unbid_message(block_number: u64, address_or_handle: &str) -> String {
     format!("**Withdrawn bid** (block {block_number})\n· `{address_or_handle}`\n")
 }
 
-pub fn weekly_thread_message(week_start_unix: u64, prefix: &str) -> String {
+pub fn challenge_thread_message(cycle: u64, prefix: &str) -> String {
     format!(
-        "**Weekly Society updates**\n\
-         Week starting Monday 00:00 UTC (Unix timestamp {week_start_unix}).\n\
+        "**Society challenge rotation {cycle}**\n\
+         Updates for this challenge round belong in this thread until the next rotation.\n\
          This thread contains automatic bids, withdrawn bids, candidate and defender votes, \
          period updates, proof-of-individuality (PoI) reminders, and candidate deadline reminders.\n\
-         Current defender: after completing PoI, send `{prefix}poi` in this week's thread \
+         Current defender: after completing PoI, send `{prefix}poi` in this rotation's thread \
          from your linked Matrix account to self-report completion for the current challenge cycle.\n\
          This stops your PoI reminder for that cycle; the bot does not verify PoI or wallet ownership."
     )
@@ -221,7 +224,7 @@ pub fn defender_poi_reminder_message(account: &str) -> String {
         "**PoI reminder**\n\
          `{account}`: your challenge deadline is within approximately 24 hours. \
          Complete your proof of individuality before the challenge ends. \
-         If already complete, self-report it in this thread using the command in the weekly root. \
+         If already complete, self-report it in this thread using the command in the rotation root. \
          The bot does not verify PoI."
     )
 }
@@ -294,14 +297,13 @@ mod tests {
     use crate::models::{MemberState, Tally};
 
     #[test]
-    fn weekly_root_explains_scope_and_prefixed_self_report() {
-        let message = weekly_thread_message(1_795_996_800, "/society ");
-        assert!(message.contains("Monday 00:00 UTC"));
-        assert!(message.contains("1795996800"));
+    fn challenge_root_explains_scope_and_prefixed_self_report() {
+        let message = challenge_thread_message(7, "/society ");
+        assert!(message.contains("challenge rotation 7"));
         assert!(message.contains("candidate and defender votes"));
         assert!(message.contains("candidate deadline reminders"));
         assert!(message.contains("`/society poi`"));
-        assert!(message.contains("this week's thread"));
+        assert!(message.contains("this rotation's thread"));
         assert!(message.contains("linked Matrix account"));
         assert!(message.contains("current challenge cycle"));
         assert!(message.contains("self-report"));
@@ -350,7 +352,7 @@ mod tests {
         assert!(message.contains("`@defender:example.org`"));
         assert!(message.contains("Complete your proof of individuality"));
         assert!(message.contains("self-report"));
-        assert!(message.contains("command in the weekly root"));
+        assert!(message.contains("command in the rotation root"));
         assert!(message.contains("does not verify PoI"));
     }
 
@@ -468,6 +470,20 @@ mod tests {
         assert!(message.contains("**Defender:** none"));
         assert!(message.contains("8 approvals · 6 rejections"));
         assert!(message.contains("**Candidate skeptic:** none"));
+    }
+
+    #[test]
+    fn claim_digest_does_not_announce_voting_or_challenge_rotation() {
+        let period = CandidatePeriod::from_block(CandidatePeriod::VOTE_PERIOD_BLOCKS);
+        let defender = Defender {
+            address_or_handle: None,
+            skeptic: None,
+            tally: Tally { approvals: 0, rejections: 0 },
+        };
+        let message = period_message(&period, &defender, &[], None, None, true);
+        assert!(message.starts_with("**New claim period started**"));
+        assert!(!message.contains("New voting period"));
+        assert!(!message.contains("New challenge period"));
     }
 
     #[test]

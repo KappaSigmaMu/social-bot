@@ -41,6 +41,9 @@ pub trait ChainData: Send + Sync {
     async fn reminder_snapshot(&self) -> Result<ReminderSnapshot> {
         Err(anyhow!("reminder snapshots are unsupported by this chain"))
     }
+    async fn challenge_round_count(&self) -> Result<u64> {
+        Ok(self.reminder_snapshot().await?.cycle)
+    }
     async fn candidate_period(&self) -> Result<CandidatePeriod> {
         Ok(CandidatePeriod::from_block(
             self.relay_block_number().await?,
@@ -69,6 +72,10 @@ where
 
     pub async fn reminder_snapshot(&self) -> Result<ReminderSnapshot> {
         self.chain.reminder_snapshot().await
+    }
+
+    pub async fn challenge_round_count(&self) -> Result<u64> {
+        self.chain.challenge_round_count().await
     }
 
     pub fn set_matrix_handle(&self, address: &str, matrix_handle: &str) -> Result<bool> {
@@ -392,9 +399,33 @@ impl SubxtKusama {
             let block_hash = block.hash().0;
             let at_block = block.at().await?;
             let events = at_block.events().fetch().await?;
+            // Intake and challenge rotations share a block. Open its thread
+            // before delivering any of that block's other Society updates.
             for event in events.iter() {
                 let event = event?;
-                if event.pallet_name() != "Society" {
+                if event.pallet_name() == "Society" && event.event_name() == "Challenged" {
+                    let challenged = SocietyEvent::Challenged {
+                        id: SocietyEventId {
+                            block_hash,
+                            event_index: event.index(),
+                            kind: SocietyEventKind::Challenged,
+                        },
+                        cycle: storage_u64(&at_block, "ChallengeRoundCount").await?,
+                    };
+                    loop {
+                        match on_event(challenged.clone()).await {
+                            Ok(()) => break,
+                            Err(err) => {
+                                error!(?err, "challenge notification failed; retrying retained event");
+                                sleep(RPC_RETRY_DELAY).await;
+                            }
+                        }
+                    }
+                }
+            }
+            for event in events.iter() {
+                let event = event?;
+                if event.pallet_name() != "Society" || event.event_name() == "Challenged" {
                     continue;
                 }
                 let event_name = event.event_name();
@@ -443,6 +474,11 @@ impl SubxtKusama {
 
 #[async_trait]
 impl ChainData for SubxtKusama {
+    async fn challenge_round_count(&self) -> Result<u64> {
+        let at = self.client().await.at_current_block().await?;
+        storage_u64(&at, "ChallengeRoundCount").await
+    }
+
     async fn candidate_period(&self) -> Result<CandidatePeriod> {
         let at = self.client().await.at_current_block().await?;
         let timing = society_timing(&at).await?;

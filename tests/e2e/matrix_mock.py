@@ -10,6 +10,7 @@ BOT_USER_ID = "@societybot:e2e.local"
 state = {
     "next_batch": 0,
     "sync_count": 0,
+    "initial_sync_count": 0,
     "events": [],
     "sent": [],
     "transactions": {},
@@ -38,6 +39,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = {
                     "next_batch": state["next_batch"],
                     "sync_count": state["sync_count"],
+                    "initial_sync_count": state["initial_sync_count"],
                     "queued_events": len(state["events"]),
                     "sent_messages": len(state["sent"]),
                 }
@@ -63,6 +65,8 @@ class Handler(BaseHTTPRequestHandler):
                     state["events"] = []
                 state["next_batch"] += 1
                 state["sync_count"] += 1
+                if since is None:
+                    state["initial_sync_count"] += 1
                 next_batch = f"s{state['next_batch']}"
             self.json_response(
                 {

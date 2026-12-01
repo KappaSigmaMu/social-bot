@@ -99,6 +99,7 @@ pub enum SocietyEventKind {
     Unbid,
     CandidateVote,
     DefenderVote,
+    Challenged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -135,6 +136,10 @@ pub enum SocietyEvent {
         defender: Option<String>,
         approve: bool,
     },
+    Challenged {
+        id: SocietyEventId,
+        cycle: u64,
+    },
 }
 
 impl SocietyEvent {
@@ -143,7 +148,8 @@ impl SocietyEvent {
             Self::Bid { id, .. }
             | Self::Unbid { id, .. }
             | Self::CandidateVote { id, .. }
-            | Self::DefenderVote { id, .. } => id,
+            | Self::DefenderVote { id, .. }
+            | Self::Challenged { id, .. } => id,
         }
     }
 }
