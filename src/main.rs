@@ -3,7 +3,7 @@ use element_bot::chain::{Society, SubxtKusama};
 use element_bot::config::Config;
 use element_bot::logging;
 use element_bot::matrix::MatrixClient;
-use element_bot::models::SeenSocietyEvents;
+use element_bot::notifications::Notifications;
 use element_bot::store::OverrideStore;
 use std::sync::Arc;
 
@@ -28,29 +28,54 @@ async fn main() -> Result<()> {
 
     let store = OverrideStore::open(&config.db_path)?;
     let chain = SubxtKusama::connect_with_retry(&config.rpc_url).await;
-    let seen_society_events = Arc::new(SeenSocietyEvents::new());
+    let prefix = config.prefix.clone();
     let event_chain = chain.clone();
     let society = Arc::new(Society::new(chain.clone(), store));
 
-    let period_matrix = matrix.clone();
-    let period_room = room_id.clone();
+    let notifications = Arc::new(Notifications::new(
+        matrix.clone(),
+        room_id.clone(),
+        society.notification_store(),
+    ));
+    let period_notifications = notifications.clone();
     let period_society = society.clone();
     let period_chain = chain.clone();
+    let period_prefix = prefix.clone();
     tokio::spawn(async move {
-        period_matrix
-            .announce_period_changes(period_room, period_society, period_chain)
+        period_notifications
+            .run_periodic(period_society, period_chain, period_prefix)
             .await;
     });
 
-    let events_matrix = matrix.clone();
-    let events_room = room_id.clone();
+    let events_notifications = notifications.clone();
     let events_society = society.clone();
-    let events_seen = seen_society_events.clone();
     tokio::spawn(async move {
-        events_matrix
-            .announce_society_events(events_room, events_society, event_chain, events_seen)
+        event_chain
+            .watch_society_events(|event| {
+                let notifications = events_notifications.clone();
+                let society = events_society.clone();
+                let prefix = prefix.clone();
+                async move {
+                    // Retain this event until delivery succeeds; reconnecting the
+                    // best-block subscription alone does not replay a failed event.
+                    loop {
+                        match notifications
+                            .announce_event(society.as_ref(), &prefix, &event)
+                            .await
+                        {
+                            Ok(()) => return Ok(()),
+                            Err(err) => {
+                                tracing::error!(?err, "failed to announce society event; retrying");
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            }
+                        }
+                    }
+                }
+            })
             .await;
     });
 
-    matrix.run(&room_id, &config.prefix, society).await
+    matrix
+        .run(&room_id, &config.prefix, society, notifications)
+        .await
 }

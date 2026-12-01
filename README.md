@@ -4,23 +4,48 @@ Rust rewrite of `s3krit/society.py`, a Matrix/Element bot for Kusama Society sta
 
 ## Behavior
 
-The bot supports the original command set:
+Commands use `!` by default; set `PREFIX` to change it.
 
-- `!ping`
-- `!defender`
-- `!info <address>`
-- `!candidates [address]`
-- `!head`
-- `!set_address <address>`
-- `!unset_address`
-- `!me`
-- `!period`
-- `!countdown`
-- `!skeptics`
-- `!skeptic`
+| Purpose | Commands |
+| --- | --- |
+| Status | `!ping`, `!head`, `!period`, `!countdown` |
+| Society accounts | `!defender`, `!candidates [address]`, `!info <address>` |
+| Skeptics | `!skeptics`, `!skeptic` |
+| Matrix address links | `!set_address <address>`, `!unset_address`, `!me` |
+| Defender PoI self-report | `!poi` inside the current weekly thread |
 
-It also polls the Kusama candidate period every 60 seconds and announces period transitions to the configured Matrix room.
-It subscribes to chain blocks and announces bid and unbid events to the configured Matrix room.
+### Automatic updates stay in one weekly thread
+
+The bot creates a weekly root at startup and checks for rollover every 60 seconds.
+Weeks start Monday at 00:00 UTC. The root is the only top-level automatic post.
+Bid, unbid, candidate-vote, defender-vote, and period-transition announcements appear as thread replies.
+Command replies also stay in their originating thread.
+
+Every 60 seconds, the bot checks chain-derived deadlines for defender PoI and rejected-candidate removal eligibility.
+It sends at most one reminder when a deadline falls within approximately 24 hours, never after that deadline.
+Candidate reminders require at least one rejection vote and at least twice as many rejections as approvals.
+They warn before `RoundCount > candidacy.round + 1` permits `drop_candidate`; removal is not automatic.
+Already-droppable candidacies receive no reminder.
+Approved candidacies do not expire and receive no expiry or claim-deadline reminders.
+Linked Matrix accounts receive explicit mentions; unlinked accounts appear as account text.
+PoI confirmations follow `ChallengeRoundCount`, independently of calendar weeks.
+
+### Confirm PoI as a self-report
+
+Reply `!poi` inside the **current weekly thread** from the Matrix account linked to the current defender.
+The bot records the report for that defender's challenge round and acknowledges it in the thread.
+Recorded confirmations suppress further PoI reminders for that challenge round.
+Outside the active thread, `!poi` produces no room reply.
+
+This is a self-report, not verification of external PoI or wallet ownership.
+Authorization relies on the resolved Matrix handle, including local address overrides.
+Do not treat `!set_address` or a PoI acknowledgment as cryptographic proof of identity.
+
+### Keep the database across restarts
+
+`DB_PATH` stores address overrides, room-scoped weekly roots, notification deduplication, and PoI confirmations.
+Keep this SQLite database across restarts to reuse roots and retain reminder and confirmation state.
+Stable Matrix transaction IDs also prevent duplicate sends when a request is retried.
 
 ## Configuration
 
@@ -216,7 +241,8 @@ cargo society:bid
 cargo society:unbid
 ```
 
-The bot should log observed bid/unbid events and send exactly one Matrix message per event, keyed by block hash and event index. If the bot restarts, in-memory dedupe resets and a previously announced event could be announced again.
+The bot sends each observed bid/unbid event into the weekly thread, keyed by block hash and event index.
+Sent-event deduplication persists in `DB_PATH`; restarting with the same database does not reset it.
 
 - `**New bid** (block X)` with the bidder and amount in KSM
 - `**Withdrawn bid** (block X)` with the account

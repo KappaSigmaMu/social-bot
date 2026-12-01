@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 #[derive(Debug)]
@@ -22,6 +22,25 @@ impl OverrideStore {
                 matrix_handle TEXT NOT NULL
             )",
             [],
+        )?;
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS weekly_threads (
+                room TEXT NOT NULL,
+                week TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                PRIMARY KEY (room, week)
+            );
+            CREATE TABLE IF NOT EXISTS sent_notifications (
+                room TEXT NOT NULL,
+                notification_key TEXT NOT NULL,
+                PRIMARY KEY (room, notification_key)
+            );
+            CREATE TABLE IF NOT EXISTS poi_confirmations (
+                room TEXT NOT NULL,
+                cycle TEXT NOT NULL,
+                address TEXT NOT NULL,
+                PRIMARY KEY (room, cycle, address)
+            );",
         )?;
         Ok(())
     }
@@ -73,17 +92,78 @@ impl OverrideStore {
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
+
+    pub fn weekly_thread(&self, room: &str, week: u64) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT event_id FROM weekly_threads WHERE room = ?1 AND week = ?2",
+                params![room, week.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_weekly_thread(&self, room: &str, week: u64, event_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO weekly_threads (room, week, event_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT (room, week) DO NOTHING",
+            params![room, week.to_string(), event_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn notification_sent(&self, room: &str, key: &str) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM sent_notifications WHERE room = ?1 AND notification_key = ?2
+                )",
+                params![room, key],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn mark_notification_sent(&self, room: &str, key: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sent_notifications (room, notification_key) VALUES (?1, ?2)
+             ON CONFLICT (room, notification_key) DO NOTHING",
+            params![room, key],
+        )?;
+        Ok(())
+    }
+
+    pub fn poi_confirmed(&self, room: &str, cycle: u64, address: &str) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM poi_confirmations
+                    WHERE room = ?1 AND cycle = ?2 AND address = ?3
+                )",
+                params![room, cycle.to_string(), address],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn confirm_poi(&self, room: &str, cycle: u64, address: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO poi_confirmations (room, cycle, address) VALUES (?1, ?2, ?3)
+             ON CONFLICT (room, cycle, address) DO NOTHING",
+            params![room, cycle.to_string(), address],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
+    use tempfile::tempdir;
 
     fn store() -> OverrideStore {
-        let file = NamedTempFile::new().unwrap();
-        let path = file.into_temp_path().keep().unwrap();
-        OverrideStore::open(path).unwrap()
+        OverrideStore::open(":memory:").unwrap()
     }
 
     #[test]
@@ -119,5 +199,128 @@ mod tests {
         assert!(!store.unset_by_matrix_handle("@missing:matrix.org").unwrap());
         assert!(store.unset_by_matrix_handle("@updated:matrix.org").unwrap());
         assert_eq!(store.matrix_handle_for_address("addr").unwrap(), None);
+    }
+
+    #[test]
+    fn weekly_threads_are_idempotent_and_isolated_by_room_and_week() {
+        let store = store();
+        assert_eq!(store.weekly_thread("room", 0).unwrap(), None);
+        store.set_weekly_thread("room", 0, "$first").unwrap();
+        store.set_weekly_thread("room", 0, "$first").unwrap();
+        store.set_weekly_thread("room", 0, "$replacement").unwrap();
+        store.set_weekly_thread("other-room", 0, "$other").unwrap();
+        store.set_weekly_thread("room", 1, "$next-week").unwrap();
+
+        assert_eq!(
+            store.weekly_thread("room", 0).unwrap().as_deref(),
+            Some("$first")
+        );
+        assert_eq!(
+            store.weekly_thread("other-room", 0).unwrap().as_deref(),
+            Some("$other")
+        );
+        assert_eq!(
+            store.weekly_thread("room", 1).unwrap().as_deref(),
+            Some("$next-week")
+        );
+        assert_eq!(store.weekly_thread("room", 2).unwrap(), None);
+    }
+
+    #[test]
+    fn sent_notifications_are_idempotent_and_isolated_by_room_and_key() {
+        let store = store();
+        assert!(!store.notification_sent("room", "event").unwrap());
+        store.mark_notification_sent("room", "event").unwrap();
+        store.mark_notification_sent("room", "event").unwrap();
+        assert!(store.notification_sent("room", "event").unwrap());
+        assert!(!store.notification_sent("other-room", "event").unwrap());
+        assert!(!store.notification_sent("room", "other-event").unwrap());
+        store.mark_notification_sent("other-room", "event").unwrap();
+        assert!(store.notification_sent("other-room", "event").unwrap());
+    }
+
+    #[test]
+    fn poi_confirmations_are_idempotent_and_isolated_by_room_cycle_and_defender() {
+        let store = store();
+        assert!(!store.poi_confirmed("room", 0, "defender").unwrap());
+        store.confirm_poi("room", 0, "defender").unwrap();
+        store.confirm_poi("room", 0, "defender").unwrap();
+        assert!(store.poi_confirmed("room", 0, "defender").unwrap());
+        assert!(!store.poi_confirmed("other-room", 0, "defender").unwrap());
+        assert!(!store.poi_confirmed("room", 1, "defender").unwrap());
+        assert!(!store.poi_confirmed("room", 0, "other-defender").unwrap());
+        store.confirm_poi("room", 1, "defender").unwrap();
+        assert!(store.poi_confirmed("room", 1, "defender").unwrap());
+    }
+
+    #[test]
+    fn notification_state_survives_reopen_and_preserves_existing_overrides() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("overrides.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (
+                    address TEXT PRIMARY KEY,
+                    matrix_handle TEXT NOT NULL
+                );
+                INSERT INTO accounts (address, matrix_handle) VALUES ('addr', '@user:example.org');",
+            )
+            .unwrap();
+        }
+        let values = [
+            0,
+            i64::MAX as u64,
+            i64::MAX as u64 + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        {
+            let store = OverrideStore::open(&path).unwrap();
+            for value in values {
+                store
+                    .set_weekly_thread("room", value, &format!("${value}"))
+                    .unwrap();
+                store.confirm_poi("room", value, "defender").unwrap();
+            }
+            store.mark_notification_sent("room", "event").unwrap();
+        }
+        {
+            let store = OverrideStore::open(&path).unwrap();
+            for value in values {
+                assert_eq!(
+                    store.weekly_thread("room", value).unwrap(),
+                    Some(format!("${value}"))
+                );
+                assert!(store.poi_confirmed("room", value, "defender").unwrap());
+                assert!(
+                    !store
+                        .poi_confirmed("other-room", value, "defender")
+                        .unwrap()
+                );
+                assert_eq!(store.weekly_thread("other-room", value).unwrap(), None);
+            }
+            assert!(!store.poi_confirmed("room", 1, "defender").unwrap());
+            assert!(store.notification_sent("room", "event").unwrap());
+            assert!(!store.notification_sent("other-room", "event").unwrap());
+            assert_eq!(
+                store.list_overrides().unwrap(),
+                vec![("addr".to_string(), "@user:example.org".to_string())]
+            );
+            store
+                .set_matrix_handle("addr", "@updated:example.org")
+                .unwrap();
+            assert!(
+                store
+                    .unset_by_matrix_handle("@updated:example.org")
+                    .unwrap()
+            );
+            assert!(store.notification_sent("room", "event").unwrap());
+            assert!(store.poi_confirmed("room", u64::MAX, "defender").unwrap());
+            assert_eq!(
+                store.weekly_thread("room", u64::MAX).unwrap(),
+                Some(format!("${}", u64::MAX))
+            );
+        }
     }
 }

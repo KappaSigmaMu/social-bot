@@ -12,6 +12,8 @@ state = {
     "sync_count": 0,
     "events": [],
     "sent": [],
+    "transactions": {},
+    "event_sequence": 0,
 }
 state_lock = threading.Lock()
 
@@ -87,44 +89,65 @@ class Handler(BaseHTTPRequestHandler):
             with state_lock:
                 state["events"] = []
                 state["sent"] = []
+                state["transactions"] = {}
             self.json_response({"reset": True})
             return
 
         if self.path == "/_test/events":
             payload = self.read_json()
             with state_lock:
-                event_id = f"$cmd-{len(state['events'])}"
-                state["events"].append(
-                    {
-                        "type": "m.room.message",
-                        "event_id": event_id,
-                        "sender": payload.get("sender", "@tester:e2e.local"),
-                        "origin_server_ts": int(time.time() * 1000),
-                        "content": {
-                            "msgtype": "m.text",
-                            "body": payload["body"],
-                        },
-                    }
-                )
-            self.json_response({"queued": True})
+                state["event_sequence"] += 1
+                event_id = f"$cmd-{state['event_sequence']}"
+                event = {
+                    "type": payload.get("type", "m.room.message"),
+                    "event_id": event_id,
+                    "sender": payload.get("sender", "@tester:e2e.local"),
+                    "origin_server_ts": int(time.time() * 1000),
+                    "content": payload.get(
+                        "content",
+                        {"msgtype": "m.text", "body": payload.get("body", "")},
+                    ),
+                }
+                for key in ("unsigned", "redacts"):
+                    if key in payload:
+                        event[key] = payload[key]
+                state["events"].append(event)
+            self.json_response({"queued": True, "event_id": event_id})
             return
 
         self.not_found()
 
     def do_PUT(self):
         parsed = urllib.parse.urlparse(self.path)
-        prefix = f"/_matrix/client/v3/rooms/{urllib.parse.quote(ROOM_ID, safe='')}/send/m.room.message/"
-        if parsed.path.startswith(prefix):
+        segments = parsed.path.split("/")
+        if (
+            len(segments) == 9
+            and segments[:5] == ["", "_matrix", "client", "v3", "rooms"]
+            and urllib.parse.unquote(segments[5]) == ROOM_ID
+            and segments[6:8] == ["send", "m.room.message"]
+            and segments[8]
+        ):
             payload = self.read_json()
+            txn_id = urllib.parse.unquote(segments[8])
+            token = self.headers.get("Authorization", "")
+            transaction = (token, ROOM_ID, txn_id)
             with state_lock:
-                state["sent"].append(
-                    {
-                        "sender": BOT_USER_ID,
-                        "body": payload.get("body", ""),
-                        "content": payload,
-                    }
-                )
-                event_id = f"$e2e-{len(state['sent'])}"
+                event_id = state["transactions"].get(transaction)
+                if event_id is None:
+                    state["event_sequence"] += 1
+                    event_id = f"$e2e-{state['event_sequence']}"
+                    state["transactions"][transaction] = event_id
+                    state["sent"].append(
+                        {
+                            "event_id": event_id,
+                            "txn_id": txn_id,
+                            "room_id": ROOM_ID,
+                            "type": "m.room.message",
+                            "sender": BOT_USER_ID,
+                            "body": payload.get("body", ""),
+                            "content": payload,
+                        }
+                    )
             self.json_response({"event_id": event_id})
             return
 

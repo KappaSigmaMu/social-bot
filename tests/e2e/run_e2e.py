@@ -7,6 +7,7 @@ import urllib.request
 BASE_URL = os.environ.get("MATRIX_TEST_URL", "http://127.0.0.1:8008")
 TEST_USER = "@tester:e2e.local"
 KNOWN_KUSAMA_ADDRESS = "FUfBKr2pDxKrxmExGp4hjU6St4BDgffzKcyAqv6pruGnez1"
+COMMAND_EVENT_IDS = set()
 
 
 def request(method, path, payload=None):
@@ -36,10 +37,19 @@ def wait_for_bot_initial_sync():
     raise AssertionError("bot did not complete initial Matrix sync")
 
 
-def send_command(body):
+def send_command(body, thread_root=None):
     before = len(messages())
-    request("POST", "/_test/events", {"body": body, "sender": TEST_USER})
-    return before
+    content = {"msgtype": "m.text", "body": body}
+    if thread_root is not None:
+        content["m.relates_to"] = {
+            "rel_type": "m.thread",
+            "event_id": thread_root,
+            "is_falling_back": True,
+            "m.in_reply_to": {"event_id": thread_root},
+        }
+    event = request("POST", "/_test/events", {"content": content, "sender": TEST_USER})
+    COMMAND_EVENT_IDS.add(event["event_id"])
+    return before, event["event_id"]
 
 
 def wait_for_new_response(after_count, predicate, label):
@@ -54,22 +64,35 @@ def wait_for_new_response(after_count, predicate, label):
                 raise AssertionError(f"{label}: bot returned error: {body}")
             if predicate(body):
                 print(f"[ok] {label}: {body.splitlines()[0]}", flush=True)
-                return body
+                return message
         time.sleep(2)
     raise AssertionError(f"{label}: timed out; messages={last_messages!r}")
 
 
-def assert_command(label, command, predicate):
-    offset = send_command(command)
-    return wait_for_new_response(offset, predicate, label)
+def assert_command(label, command, predicate, thread_root=None):
+    offset, event_id = send_command(command, thread_root)
+    message = wait_for_new_response(offset, predicate, label)
+    relation = message["content"].get("m.relates_to", {})
+    assert relation.get("m.in_reply_to", {}).get("event_id") == event_id, message
+    if thread_root is None:
+        assert relation.get("rel_type") != "m.thread", message
+    else:
+        assert relation.get("rel_type") == "m.thread", message
+        assert relation.get("event_id") == thread_root, message
+    return message
 
 
 def assert_no_response(label, body):
-    offset = send_command(body)
+    offset, event_id = send_command(body)
     time.sleep(5)
-    current = messages()
-    if len(current) != offset:
-        raise AssertionError(f"{label}: expected no bot response; new={current[offset:]!r}")
+    replies = [
+        message
+        for message in messages()[offset:]
+        if message["content"].get("m.relates_to", {}).get("m.in_reply_to", {}).get("event_id")
+        == event_id
+    ]
+    if replies:
+        raise AssertionError(f"{label}: expected no bot response; new={replies!r}")
     print(f"[ok] {label}: no response", flush=True)
 
 
@@ -77,11 +100,44 @@ def contains_all(*fragments):
     return lambda body: all(fragment in body for fragment in fragments)
 
 
+def assert_automatic_threads(root):
+    current = messages()
+    roots = [
+        message for message in current
+        if "m.relates_to" not in message["content"]
+    ]
+    assert [message["event_id"] for message in roots] == [root["event_id"]], roots
+    for message in current:
+        if message["event_id"] == root["event_id"]:
+            continue
+        relation = message["content"].get("m.relates_to", {})
+        reply_to = relation.get("m.in_reply_to", {}).get("event_id")
+        if reply_to in COMMAND_EVENT_IDS:
+            continue
+        assert relation.get("rel_type") == "m.thread", message
+        assert relation.get("event_id") == root["event_id"], message
+        assert reply_to == root["event_id"], message
+        assert relation.get("is_falling_back") is True, message
+    print("[ok] automatic messages stay in the weekly thread", flush=True)
+
+
 def main():
     request("GET", "/_test/health")
-    request("POST", "/_test/reset")
+    # Keep startup sends: resetting here could erase the persisted weekly root.
     wait_for_bot_initial_sync()
+    root = wait_for_new_response(
+        0, lambda body: "!poi" in body, "weekly thread startup root"
+    )
+    assert "m.relates_to" not in root["content"], root
+    assert root["event_id"], root
     assert_no_response("non-command Matrix message", "hello bot")
+    assert_no_response("PoI outside the weekly thread", "!poi")
+    assert_command(
+        "ping inside weekly thread",
+        "!ping",
+        lambda body: body.startswith("Pong!"),
+        thread_root=root["event_id"],
+    )
 
     cases = [
         (
@@ -148,6 +204,7 @@ def main():
 
     for label, command, predicate in cases:
         assert_command(label, command, predicate)
+    assert_automatic_threads(root)
 
     print("e2e passed")
 

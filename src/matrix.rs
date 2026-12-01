@@ -1,7 +1,5 @@
-use crate::chain::{ChainData, Society, SubxtKusama};
+use crate::chain::{ChainData, Society};
 use crate::commands::handle_command;
-use crate::messages::{new_bid_message, period_message, unbid_message};
-use crate::models::{Bid, CandidatePeriodKind, SeenSocietyEvents, SocietyEvent};
 use crate::overrides_import::HistoryMessage;
 use anyhow::{Context, Result};
 use reqwest::{Client, Url};
@@ -49,15 +47,8 @@ impl MatrixClient {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos()
         );
-        let url = self.send_message_url(room_id, &txn_id)?;
-        self.http
-            .put(url)
-            .bearer_auth(&self.token)
-            .json(&message_payload(body, in_reply_to))
-            .send()
-            .await?
-            .error_for_status()
-            .context("sending Matrix message")?;
+        self.send_payload(room_id, &txn_id, &message_payload(body, in_reply_to))
+            .await?;
         info!(
             room_id,
             message = strip_markdown(body),
@@ -65,6 +56,73 @@ impl MatrixClient {
             "sent Matrix message"
         );
         Ok(())
+    }
+
+    pub async fn send_root_message(
+        &self,
+        room_id: &str,
+        body: &str,
+        txn_id: &str,
+    ) -> Result<String> {
+        let mut payload = message_payload(body, None);
+        payload["m.mentions"] = json!({"user_ids": []});
+        self.send_payload(room_id, txn_id, &payload).await
+    }
+
+    pub async fn send_thread_message(
+        &self,
+        room_id: &str,
+        body: &str,
+        root_event_id: &str,
+        in_reply_to: Option<&str>,
+        mentions: &[String],
+        txn_id: &str,
+    ) -> Result<String> {
+        self.send_payload(
+            room_id,
+            txn_id,
+            &thread_message_payload(body, root_event_id, in_reply_to, mentions),
+        )
+        .await
+    }
+
+    async fn send_payload(
+        &self,
+        room_id: &str,
+        txn_id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<String> {
+        let response: SendResponse = self
+            .http
+            .put(self.send_message_url(room_id, txn_id)?)
+            .bearer_auth(&self.token)
+            .json(payload)
+            .send()
+            .await?
+            .error_for_status()
+            .context("sending Matrix message")?
+            .json()
+            .await
+            .context("decoding Matrix send response")?;
+        Ok(response.event_id)
+    }
+
+    async fn reply_to_event(&self, room_id: &str, body: &str, event: &RoomEvent) -> Result<()> {
+        if let Some(root) = event.thread_root() {
+            let txn_id = match event.event_id.as_deref() {
+                Some(id) => format!("command-{id}"),
+                None => std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+                    .to_string(),
+            };
+            self.send_thread_message(room_id, body, root, event.event_id.as_deref(), &[], &txn_id)
+                .await?;
+            Ok(())
+        } else {
+            self.send_message(room_id, body, event.event_id.as_deref())
+                .await
+        }
     }
 
     async fn sync(&self, since: Option<&str>) -> Result<SyncResponse> {
@@ -92,7 +150,7 @@ impl MatrixClient {
         Ok(self.homeserver.join(&format!(
             "/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
             url_escape(room_id),
-            txn_id
+            url_escape(txn_id)
         ))?)
     }
 
@@ -260,7 +318,13 @@ impl MatrixClient {
         Ok(url)
     }
 
-    pub async fn run<C>(&self, room_id: &str, prefix: &str, society: Arc<Society<C>>) -> Result<()>
+    pub async fn run<C>(
+        &self,
+        room_id: &str,
+        prefix: &str,
+        society: Arc<Society<C>>,
+        notifications: Arc<crate::notifications::Notifications>,
+    ) -> Result<()>
     where
         C: ChainData + 'static,
     {
@@ -278,7 +342,7 @@ impl MatrixClient {
                             if event.sender == self.user_id {
                                 continue;
                             }
-                            let Some(body) = event.content.body.as_deref() else {
+                            let Some(body) = event.command_body() else {
                                 continue;
                             };
                             info!(
@@ -287,6 +351,23 @@ impl MatrixClient {
                                 message = body,
                                 "received Matrix message"
                             );
+                            match notifications
+                                .handle_poi(
+                                    society.as_ref(),
+                                    prefix,
+                                    &event.sender,
+                                    body,
+                                    event.thread_root(),
+                                )
+                                .await
+                            {
+                                Ok(true) => continue,
+                                Ok(false) => {}
+                                Err(err) => {
+                                    error!(?err, "PoI confirmation failed");
+                                    continue;
+                                }
+                            }
                             match handle_command(
                                 society.as_ref(),
                                 prefix,
@@ -297,13 +378,8 @@ impl MatrixClient {
                             .await
                             {
                                 Ok(Some(response)) => {
-                                    if let Err(err) = self
-                                        .send_message(
-                                            room_id,
-                                            &response,
-                                            event.event_id.as_deref(),
-                                        )
-                                        .await
+                                    if let Err(err) =
+                                        self.reply_to_event(room_id, &response, event).await
                                     {
                                         error!(?err, "failed to send Matrix response");
                                     }
@@ -312,11 +388,7 @@ impl MatrixClient {
                                 Err(err) => {
                                     error!(?err, "command failed");
                                     let _ = self
-                                        .send_message(
-                                            room_id,
-                                            &format!("Error: {err:#}"),
-                                            event.event_id.as_deref(),
-                                        )
+                                        .reply_to_event(room_id, &format!("Error: {err:#}"), event)
                                         .await;
                                 }
                             }
@@ -331,117 +403,6 @@ impl MatrixClient {
             info!("Matrix sync cycle complete");
         }
     }
-
-    pub async fn announce_period_changes<C>(
-        &self,
-        room_id: String,
-        society: Arc<Society<C>>,
-        rpc_chain: SubxtKusama,
-    ) where
-        C: ChainData + 'static,
-    {
-        let mut last_period: Option<CandidatePeriodKind> = None;
-        loop {
-            match period_snapshot(society.as_ref()).await {
-                Ok((period_kind, message)) => {
-                    if let Some(last_period) = last_period
-                        && last_period != period_kind
-                        && let Err(err) = self.send_message(&room_id, &message, None).await
-                    {
-                        error!(?err, "failed to announce period change");
-                    }
-                    last_period = Some(period_kind);
-                }
-                Err(err) => {
-                    error!(?err, "failed to poll candidate period; reconnecting RPC");
-                    rpc_chain.reconnect().await;
-                }
-            }
-            sleep(Duration::from_secs(60)).await;
-        }
-    }
-
-    pub async fn announce_society_events(
-        &self,
-        room_id: String,
-        society: Arc<Society<SubxtKusama>>,
-        chain: SubxtKusama,
-        seen_events: Arc<SeenSocietyEvents>,
-    ) {
-        chain
-            .watch_society_events(|event| {
-                let room_id = room_id.clone();
-                let society = society.clone();
-                let seen_events = seen_events.clone();
-                let matrix = self.clone();
-                async move {
-                    if !seen_events.mark_seen(event.id()) {
-                        return Ok(());
-                    }
-                    match event {
-                        SocietyEvent::Bid {
-                            block_number,
-                            address,
-                            bid_plancks,
-                            ..
-                        } => {
-                            let address_or_handle =
-                                society.format_account_display(&address).await?;
-                            matrix
-                                .send_message(
-                                    &room_id,
-                                    &new_bid_message(
-                                        block_number,
-                                        &Bid {
-                                            address_or_handle,
-                                            bid_plancks,
-                                        },
-                                    ),
-                                    None,
-                                )
-                                .await?;
-                        }
-                        SocietyEvent::Unbid {
-                            block_number,
-                            address,
-                            ..
-                        } => {
-                            let address_or_handle =
-                                society.format_account_display(&address).await?;
-                            matrix
-                                .send_message(
-                                    &room_id,
-                                    &unbid_message(block_number, &address_or_handle),
-                                    None,
-                                )
-                                .await?;
-                        }
-                    }
-                    Ok(())
-                }
-            })
-            .await;
-    }
-}
-
-async fn period_snapshot<C>(society: &Society<C>) -> Result<(CandidatePeriodKind, String)>
-where
-    C: ChainData,
-{
-    let period = society.get_candidate_period().await?;
-    let defender = society.get_defending().await?;
-    let candidates = society.get_candidates().await?;
-    let head = society.get_head_display().await?;
-    let candidate_skeptic = society.get_candidate_skeptic().await?;
-    let message = period_message(
-        &period,
-        &defender,
-        &candidates,
-        head.as_deref(),
-        candidate_skeptic.as_deref(),
-        true,
-    );
-    Ok((period.kind, message))
 }
 
 fn url_escape(value: &str) -> String {
@@ -483,6 +444,53 @@ fn message_payload(body: &str, in_reply_to: Option<&str>) -> serde_json::Value {
     payload
 }
 
+fn thread_message_payload(
+    body: &str,
+    root_event_id: &str,
+    in_reply_to: Option<&str>,
+    mentions: &[String],
+) -> serde_json::Value {
+    let mut payload = json!({
+        "msgtype": "m.text",
+        "body": strip_markdown(body),
+        "format": "org.matrix.custom.html",
+        "formatted_body": markdown_to_html_with_mentions(body, mentions),
+        "m.mentions": {"user_ids": mentions},
+    });
+    payload["m.relates_to"] = json!({
+        "rel_type": "m.thread",
+        "event_id": root_event_id,
+        "is_falling_back": in_reply_to.is_none(),
+        "m.in_reply_to": {"event_id": in_reply_to.unwrap_or(root_event_id)},
+    });
+    payload
+}
+
+fn html_text_with_mentions(text: &str, mentions: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        if let Some(user) = mentions
+            .iter()
+            .filter(|user| !user.is_empty() && text[index..].starts_with(user.as_str()))
+            .max_by_key(|user| user.len())
+        {
+            out.push_str("<a href=\"https://matrix.to/#/");
+            out.push_str(&url_escape(user));
+            out.push_str("\">");
+            out.push_str(&escape_html(user));
+            out.push_str("</a>");
+            index += user.len();
+        } else {
+            let ch = text[index..].chars().next().expect("valid utf-8");
+            let mut bytes = [0; 4];
+            out.push_str(&escape_html(ch.encode_utf8(&mut bytes)));
+            index += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -503,14 +511,27 @@ fn read_until_delimiter(input: &str, start: usize, delimiter: &str) -> Option<(S
 }
 
 fn markdown_to_html(input: &str) -> String {
+    markdown_to_html_with_mentions(input, &[])
+}
+
+fn markdown_to_html_with_mentions(input: &str, mentions: &[String]) -> String {
     let mut out = String::with_capacity(input.len());
     let mut index = 0;
     while index < input.len() {
+        if let Some(user) = mentions
+            .iter()
+            .filter(|user| !user.is_empty() && input[index..].starts_with(user.as_str()))
+            .max_by_key(|user| user.len())
+        {
+            out.push_str(&html_text_with_mentions(user, mentions));
+            index += user.len();
+            continue;
+        }
         if input[index..].starts_with("**")
             && let Some((content, next)) = read_until_delimiter(input, index + 2, "**")
         {
             out.push_str("<strong>");
-            out.push_str(&escape_html(&content));
+            out.push_str(&html_text_with_mentions(&content, mentions));
             out.push_str("</strong>");
             index = next;
             continue;
@@ -519,7 +540,7 @@ fn markdown_to_html(input: &str) -> String {
             && let Some((content, next)) = read_until_delimiter(input, index + 1, "`")
         {
             out.push_str("<code>");
-            out.push_str(&escape_html(&content));
+            out.push_str(&html_text_with_mentions(&content, mentions));
             out.push_str("</code>");
             index = next;
             continue;
@@ -624,6 +645,11 @@ struct SyncResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct SendResponse {
+    event_id: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct RoomAliasResponse {
     room_id: String,
 }
@@ -647,6 +673,10 @@ struct Timeline {
 
 #[derive(Debug, Deserialize)]
 struct RoomEvent {
+    #[serde(default, rename = "type")]
+    event_type: String,
+    #[serde(default)]
+    unsigned: serde_json::Value,
     #[serde(default)]
     event_id: Option<String>,
     sender: String,
@@ -659,21 +689,204 @@ struct RoomEvent {
 #[derive(Debug, Default, Deserialize)]
 struct MessageContent {
     body: Option<String>,
+    #[serde(rename = "m.relates_to")]
+    relates_to: Option<MessageRelation>,
+    #[serde(rename = "m.new_content")]
+    new_content: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MessageRelation {
+    rel_type: Option<String>,
+    event_id: Option<String>,
+}
+
+impl RoomEvent {
+    fn command_body(&self) -> Option<&str> {
+        if self.event_type != "m.room.message"
+            || self.unsigned.get("redacted_because").is_some()
+            || self.content.new_content.is_some()
+            || self
+                .content
+                .relates_to
+                .as_ref()
+                .is_some_and(|relation| relation.rel_type.as_deref() == Some("m.replace"))
+        {
+            return None;
+        }
+        self.content.body.as_deref()
+    }
+
+    fn thread_root(&self) -> Option<&str> {
+        let relation = self.content.relates_to.as_ref()?;
+        (relation.rel_type.as_deref() == Some("m.thread"))
+            .then_some(relation.event_id.as_deref())
+            .flatten()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chain::Society;
-    use crate::chain::tests::FakeChain;
-    use crate::models::{Candidate, Tally};
-    use crate::store::OverrideStore;
-    use tempfile::NamedTempFile;
 
-    fn test_society(chain: FakeChain) -> Society<FakeChain> {
-        let file = NamedTempFile::new().unwrap();
-        let path = file.into_temp_path().keep().unwrap();
-        Society::new(chain, OverrideStore::open(path).unwrap())
+    #[tokio::test]
+    async fn sends_root_and_thread_with_server_event_ids() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for event_id in ["$server-root", "$server-thread"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut length = None;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut bytes = vec![0; length.unwrap()];
+                reader.read_exact(&mut bytes).unwrap();
+                let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                requests.push((request_line, payload));
+                drop(reader);
+                let body = json!({"event_id": event_id}).to_string();
+                write!(stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body,
+                ).unwrap();
+            }
+            requests
+        });
+        let client = MatrixClient::new(
+            &format!("http://{address}"),
+            "test-token".into(),
+            "@bot:test".into(),
+        )
+        .unwrap();
+        let root = client
+            .send_root_message("!room:test", "Weekly", "week/1?#")
+            .await
+            .unwrap();
+        assert_eq!(root, "$server-root");
+        let sent = client
+            .send_thread_message(
+                "!room:test",
+                "Hello `@alice:test`",
+                &root,
+                None,
+                &["@alice:test".into()],
+                "event/2?#",
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent, "$server-thread");
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests[0].0,
+            "PUT /_matrix/client/v3/rooms/%21room%3Atest/send/m.room.message/week%2F1%3F%23 HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            requests[1].0,
+            "PUT /_matrix/client/v3/rooms/%21room%3Atest/send/m.room.message/event%2F2%3F%23 HTTP/1.1\r\n"
+        );
+        assert!(requests[0].1.get("m.relates_to").is_none());
+        assert_eq!(requests[0].1["m.mentions"]["user_ids"], json!([]));
+        assert_eq!(
+            requests[1].1["m.relates_to"],
+            json!({
+                "rel_type": "m.thread",
+                "event_id": "$server-root",
+                "is_falling_back": true,
+                "m.in_reply_to": {"event_id": "$server-root"},
+            })
+        );
+        assert_eq!(
+            requests[1].1["m.mentions"]["user_ids"],
+            json!(["@alice:test"])
+        );
+        assert_eq!(
+            requests[1].1["formatted_body"],
+            "Hello <code><a href=\"https://matrix.to/#/%40alice%3Atest\">@alice:test</a></code>"
+        );
+    }
+
+    #[test]
+    fn thread_replies_preserve_root_without_fallback_flag() {
+        let payload = thread_message_payload("Pong!", "$root", Some("$command"), &[]);
+        assert_eq!(
+            payload["m.relates_to"],
+            json!({
+                "rel_type": "m.thread",
+                "event_id": "$root",
+                "is_falling_back": false,
+                "m.in_reply_to": {"event_id": "$command"},
+            })
+        );
+        assert_eq!(payload["m.mentions"]["user_ids"], json!([]));
+    }
+
+    #[test]
+    fn mentions_are_explicit_and_html_safe() {
+        let user = "@alice:<>&\"/test".to_owned();
+        let body = format!("**Alert** `{user}` <script> @other:test");
+        let payload = thread_message_payload(&body, "$root", None, std::slice::from_ref(&user));
+        assert_eq!(payload["m.mentions"]["user_ids"], json!([user]));
+        assert_eq!(
+            payload["formatted_body"],
+            "<strong>Alert</strong> <code><a href=\"https://matrix.to/#/%40alice%3A%3C%3E%26%22%2Ftest\">@alice:&lt;&gt;&amp;&quot;/test</a></code> &lt;script&gt; @other:test"
+        );
+        assert_eq!(
+            thread_message_payload("@other:test", "$root", None, &[])["formatted_body"],
+            "@other:test"
+        );
+    }
+
+    #[test]
+    fn ignores_non_messages_edits_and_redactions() {
+        let original = json!({
+            "type": "m.room.message",
+            "sender": "@alice:test",
+            "content": {
+                "body": "!poi",
+                "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"},
+            },
+        });
+        let event: RoomEvent = serde_json::from_value(original.clone()).unwrap();
+        assert_eq!(event.command_body(), Some("!poi"));
+        assert_eq!(event.thread_root(), Some("$root"));
+        for event_type in ["m.room.redaction", "m.reaction", "m.room.member", ""] {
+            let mut value = original.clone();
+            value["type"] = json!(event_type);
+            let event: RoomEvent = serde_json::from_value(value).unwrap();
+            assert_eq!(event.command_body(), None);
+        }
+        let mut edit = original.clone();
+        edit["content"]["m.relates_to"]["rel_type"] = json!("m.replace");
+        let event: RoomEvent = serde_json::from_value(edit).unwrap();
+        assert_eq!(event.command_body(), None);
+        let mut replacement = original.clone();
+        replacement["content"]["m.new_content"] = json!({"body": "!poi"});
+        let event: RoomEvent = serde_json::from_value(replacement).unwrap();
+        assert_eq!(event.command_body(), None);
+        let mut redacted = original;
+        redacted["unsigned"] = json!({"redacted_because": {}});
+        let event: RoomEvent = serde_json::from_value(redacted).unwrap();
+        assert_eq!(event.command_body(), None);
     }
 
     #[test]
@@ -766,32 +979,6 @@ mod tests {
             Some("!ping")
         );
         assert_eq!(room.timeline.events[1].origin_server_ts, None);
-    }
-
-    #[tokio::test]
-    async fn builds_period_snapshot_message() {
-        let mut chain = FakeChain {
-            block_number: 1,
-            head: Some("@head:matrix.org".to_owned()),
-            defender: Some("@defender:matrix.org".to_owned()),
-            defender_skeptic: Some("@defender-skeptic:matrix.org".to_owned()),
-            candidate_skeptic: Some("@candidate-skeptic:matrix.org".to_owned()),
-            ..Default::default()
-        };
-        chain.candidates.push(Candidate {
-            address_or_handle: "@candidate:matrix.org".to_owned(),
-            bid_plancks: 1_000_000_000_000,
-            tally: Tally {
-                approvals: 1,
-                rejections: 0,
-            },
-        });
-        let society = test_society(chain);
-
-        let (kind, message) = period_snapshot(&society).await.unwrap();
-        assert_eq!(kind, CandidatePeriodKind::Voting);
-        assert!(message.contains("**New voting period started**"));
-        assert!(message.contains("@candidate:matrix.org"));
     }
 
     #[test]

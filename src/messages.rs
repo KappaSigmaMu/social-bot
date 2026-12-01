@@ -122,8 +122,7 @@ pub fn intake_countdown_message(blocks_remaining: u64, next_intake_at: u64) -> S
         return format!("Next intake is due now (at block {next_intake_at})");
     }
 
-    let duration =
-        Duration::from_secs(blocks_remaining * CandidatePeriod::SECONDS_PER_BLOCK);
+    let duration = Duration::from_secs(blocks_remaining * CandidatePeriod::SECONDS_PER_BLOCK);
     format!(
         "Next intake in {} (at block {next_intake_at})",
         format_readable_countdown(duration)
@@ -176,6 +175,65 @@ pub fn new_bid_message(block_number: u64, bid: &Bid) -> String {
 
 pub fn unbid_message(block_number: u64, address_or_handle: &str) -> String {
     format!("**Withdrawn bid** (block {block_number})\n· `{address_or_handle}`\n")
+}
+
+pub fn weekly_thread_message(week_start_unix: u64, prefix: &str) -> String {
+    format!(
+        "**Weekly Society updates**\n\
+         Week starting Monday 00:00 UTC (Unix timestamp {week_start_unix}).\n\
+         This thread contains automatic bids, withdrawn bids, candidate and defender votes, \
+         period updates, proof-of-individuality (PoI) reminders, and candidate deadline reminders.\n\
+         Current defender: after completing PoI, send `{prefix}poi` in this week's thread \
+         from your linked Matrix account to self-report completion for the current challenge cycle.\n\
+         This stops your PoI reminder for that cycle; the bot does not verify PoI or wallet ownership."
+    )
+}
+
+pub fn candidate_vote_message(block: u64, voter: &str, candidate: &str, approve: bool) -> String {
+    let direction = if approve { "Approve" } else { "Reject" };
+    format!(
+        "**Candidate vote** (block {block})\n\
+         · Voter: `{voter}`\n· Candidate: `{candidate}`\n· Vote: {direction}\n"
+    )
+}
+
+pub fn defender_vote_message(
+    block: u64,
+    voter: &str,
+    defender: Option<&str>,
+    approve: bool,
+) -> String {
+    let direction = if approve { "Approve" } else { "Reject" };
+    match defender {
+        Some(defender) => format!(
+            "**Defender vote** (block {block})\n\
+             · Voter: `{voter}`\n· Defender: `{defender}`\n· Vote: {direction}\n"
+        ),
+        None => format!(
+            "**Defender vote** (block {block})\n\
+             · Voter: `{voter}`\n· Defender: unknown at this block\n· Vote: {direction}\n"
+        ),
+    }
+}
+
+pub fn defender_poi_reminder_message(account: &str) -> String {
+    format!(
+        "**PoI reminder**\n\
+         `{account}`: your challenge deadline is within approximately 24 hours. \
+         Complete your proof of individuality before the challenge ends. \
+         If already complete, self-report it in this thread using the command in the weekly root. \
+         The bot does not verify PoI."
+    )
+}
+
+pub fn candidate_expiry_reminder_message(account: &str) -> String {
+    format!(
+        "**Candidate removal reminder**\n\
+         `{account}`: your candidacy may become eligible for removal within approximately 24 hours \
+         because of its rejection tally. \
+         Review your candidacy status and voting outcome; \
+         you are not currently eligible to claim membership."
+    )
 }
 
 fn candidate_line(candidate: &Candidate) -> String {
@@ -234,6 +292,67 @@ fn format_duration(duration: Duration) -> String {
 mod tests {
     use super::*;
     use crate::models::{MemberState, Tally};
+
+    #[test]
+    fn weekly_root_explains_scope_and_prefixed_self_report() {
+        let message = weekly_thread_message(1_795_996_800, "/society ");
+        assert!(message.contains("Monday 00:00 UTC"));
+        assert!(message.contains("1795996800"));
+        assert!(message.contains("candidate and defender votes"));
+        assert!(message.contains("candidate deadline reminders"));
+        assert!(message.contains("`/society poi`"));
+        assert!(message.contains("this week's thread"));
+        assert!(message.contains("linked Matrix account"));
+        assert!(message.contains("current challenge cycle"));
+        assert!(message.contains("self-report"));
+        assert!(message.contains("does not verify PoI or wallet ownership"));
+        assert!(!message.contains("!poi"));
+    }
+
+    #[test]
+    fn vote_messages_preserve_direction_and_participants() {
+        for approve in [false, true] {
+            let direction = if approve { "Approve" } else { "Reject" };
+            let candidate = candidate_vote_message(123, "voter-a", "candidate-b", approve);
+            let defender = defender_vote_message(123, "voter-a", Some("defender-b"), approve);
+            for message in [&candidate, &defender] {
+                assert!(message.contains("(block 123)"));
+                assert!(message.contains("Voter: `voter-a`"));
+                assert!(message.contains(&format!("Vote: {direction}")));
+            }
+            assert!(candidate.contains("Candidate: `candidate-b`"));
+            assert!(defender.contains("Defender: `defender-b`"));
+        }
+    }
+
+    #[test]
+    fn missing_historical_defender_is_not_attributed() {
+        let message = defender_vote_message(123, "voter-a", None, false);
+        assert!(message.contains("Defender: unknown at this block"));
+        assert!(message.contains("Vote: Reject"));
+    }
+
+    #[test]
+    fn candidate_reminder_warns_of_removal_without_claim_urgency() {
+        let risk = candidate_expiry_reminder_message("candidate-b");
+        assert!(risk.contains("`candidate-b`"));
+        assert!(risk.contains("may become eligible for removal"));
+        assert!(risk.contains("Review your candidacy status"));
+        assert!(risk.contains("not currently eligible"));
+        assert!(!risk.contains("will be rejected"));
+        assert!(!risk.contains("submit your claim"));
+        assert!(!risk.contains("candidacy expires"));
+    }
+
+    #[test]
+    fn poi_reminder_explains_action_without_claiming_verification() {
+        let message = defender_poi_reminder_message("@defender:example.org");
+        assert!(message.contains("`@defender:example.org`"));
+        assert!(message.contains("Complete your proof of individuality"));
+        assert!(message.contains("self-report"));
+        assert!(message.contains("command in the weekly root"));
+        assert!(message.contains("does not verify PoI"));
+    }
 
     #[test]
     fn renders_no_candidates() {

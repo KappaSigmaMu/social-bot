@@ -1,7 +1,7 @@
 use crate::messages::format_address_with_handle;
 use crate::models::{
-    Bid, Candidate, CandidatePeriod, Defender, MemberInfo, MemberState, SocietyEvent,
-    SocietyEventId, SocietyEventKind, Tally,
+    Bid, Candidate, CandidatePeriod, CandidatePeriodKind, Defender, MemberInfo, MemberState,
+    ReminderCandidate, ReminderSnapshot, SocietyEvent, SocietyEventId, SocietyEventKind, Tally,
 };
 use crate::ss58::{decode_account_id, encode_account_id, is_valid_address, is_valid_matrix_handle};
 use crate::store::OverrideStore;
@@ -38,6 +38,14 @@ pub trait ChainData: Send + Sync {
     async fn relay_block_number(&self) -> Result<u64>;
     async fn next_intake_at(&self) -> Result<Option<u64>>;
     async fn identity_matrix_handle(&self, address: &str) -> Result<Option<String>>;
+    async fn reminder_snapshot(&self) -> Result<ReminderSnapshot> {
+        Err(anyhow!("reminder snapshots are unsupported by this chain"))
+    }
+    async fn candidate_period(&self) -> Result<CandidatePeriod> {
+        Ok(CandidatePeriod::from_block(
+            self.relay_block_number().await?,
+        ))
+    }
 }
 
 pub struct Society<C> {
@@ -54,6 +62,13 @@ where
             chain,
             store: Arc::new(Mutex::new(store)),
         }
+    }
+    pub fn notification_store(&self) -> Arc<Mutex<OverrideStore>> {
+        Arc::clone(&self.store)
+    }
+
+    pub async fn reminder_snapshot(&self) -> Result<ReminderSnapshot> {
+        self.chain.reminder_snapshot().await
     }
 
     pub fn set_matrix_handle(&self, address: &str, matrix_handle: &str) -> Result<bool> {
@@ -160,9 +175,7 @@ where
     }
 
     pub async fn get_candidate_period(&self) -> Result<CandidatePeriod> {
-        Ok(CandidatePeriod::from_block(
-            self.chain.relay_block_number().await?,
-        ))
+        self.chain.candidate_period().await
     }
 
     pub async fn get_block_number(&self) -> Result<u64> {
@@ -388,13 +401,40 @@ impl SubxtKusama {
                 let event_index = event.index();
                 let values = event.decode_fields_unchecked_as::<Value>()?;
                 let json = value_to_json(values)?;
-                let Some(society_event) =
+                let Some(mut society_event) =
                     parse_society_event(block_number, block_hash, event_index, event_name, &json)
                 else {
+                    if matches!(event_name, "Bid" | "Unbid" | "Vote" | "DefenderVote") {
+                        return Err(anyhow!(
+                            "malformed Society::{event_name} at {block_number}/{event_index}"
+                        ));
+                    }
                     continue;
                 };
+                if let SocietyEvent::DefenderVote { defender, .. } = &mut society_event {
+                    match fetch_at(&at_block, "Society", "Defending").await {
+                        Ok(Some(value)) => match decode_defender(&value_to_json(value)?) {
+                            Ok(address) => *defender = Some(address),
+                            Err(err) => {
+                                warn!(?err, block_number, "cannot decode event-block defender")
+                            }
+                        },
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!(?err, block_number, "cannot resolve event-block defender")
+                        }
+                    }
+                }
                 info!(?society_event, "observed society event");
-                on_event(society_event).await?;
+                loop {
+                    match on_event(society_event.clone()).await {
+                        Ok(()) => break,
+                        Err(err) => {
+                            error!(?err, "society notification failed; retrying retained event");
+                            sleep(RPC_RETRY_DELAY).await;
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -403,6 +443,54 @@ impl SubxtKusama {
 
 #[async_trait]
 impl ChainData for SubxtKusama {
+    async fn candidate_period(&self) -> Result<CandidatePeriod> {
+        let at = self.client().await.at_current_block().await?;
+        let timing = society_timing(&at).await?;
+        Ok(timing.period())
+    }
+
+    async fn reminder_snapshot(&self) -> Result<ReminderSnapshot> {
+        let at = self.client().await.at_current_block().await?;
+        let timing = society_timing(&at).await?;
+        let round = storage_u64(&at, "RoundCount").await?;
+        let cycle = storage_u64(&at, "ChallengeRoundCount").await?;
+        let defender = fetch_at(&at, "Society", "Defending")
+            .await?
+            .map(value_to_json)
+            .transpose()?
+            .as_ref()
+            .map(decode_defender)
+            .transpose()?;
+        let storage_client = at.storage();
+        let mut iter = storage_client
+            .iter(
+                storage::<Vec<Value>, Value>("Society", "Candidates"),
+                Vec::<Value>::new(),
+            )
+            .await?;
+        let mut candidates = Vec::new();
+        while let Some(item) = iter.next().await {
+            let pair = item?;
+            let account = account_from_key(pair.key_bytes())
+                .ok_or_else(|| anyhow!("malformed Society::Candidates account key"))?;
+            let json = value_to_json(pair.value().decode()?)?;
+            if let Some(deadline_block) = candidate_drop_deadline(&json, round, &timing)? {
+                candidates.push(ReminderCandidate {
+                    address: encode_account_id(&account, KUSAMA_SS58_PREFIX),
+                    deadline_block,
+                });
+            }
+        }
+        Ok(ReminderSnapshot {
+            block_number: timing.now,
+            cycle,
+            period_cycle: round,
+            defender,
+            defender_deadline_block: timing.next_challenge,
+            candidates,
+        })
+    }
+
     async fn bids_raw(&self) -> Result<Vec<Bid>> {
         let Some(value) = self.fetch("Society", "Bids").await? else {
             return Ok(Vec::new());
@@ -569,6 +657,206 @@ impl ChainData for SubxtKusama {
     }
 }
 
+type ChainBlock = subxt::client::OnlineClientAtBlock<PolkadotConfig>;
+
+async fn fetch_at(at: &ChainBlock, pallet: &str, entry: &str) -> Result<Option<Value>> {
+    Ok(at
+        .storage()
+        .try_fetch(
+            storage::<Vec<Value>, Value>(pallet, entry),
+            Vec::<Value>::new(),
+        )
+        .await?
+        .map(|value| value.decode())
+        .transpose()?)
+}
+
+fn value_u64(value: &Value, name: &str) -> Result<u64> {
+    value
+        .as_u128()
+        .and_then(|number| u64::try_from(number).ok())
+        .ok_or_else(|| anyhow!("invalid {name}: expected u64"))
+}
+
+async fn storage_u64(at: &ChainBlock, entry: &str) -> Result<u64> {
+    // fetch (rather than try_fetch) preserves the runtime's ValueQuery default.
+    let value = at
+        .storage()
+        .fetch(
+            storage::<Vec<Value>, Value>("Society", entry),
+            Vec::<Value>::new(),
+        )
+        .await?
+        .decode()?;
+    value_u64(&value, entry)
+}
+
+struct SocietyTiming {
+    now: u64,
+    voting: u64,
+    claim: u64,
+    rotation: u64,
+    next_intake: u64,
+    next_challenge: u64,
+}
+
+impl SocietyTiming {
+    fn period(&self) -> CandidatePeriod {
+        let phase = self.now % self.rotation;
+        if phase < self.voting {
+            CandidatePeriod {
+                kind: CandidatePeriodKind::Voting,
+                voting_blocks_left: self.voting - phase,
+                claim_blocks_left: self.claim,
+            }
+        } else {
+            CandidatePeriod {
+                kind: CandidatePeriodKind::Claim,
+                voting_blocks_left: 0,
+                claim_blocks_left: self.rotation - phase,
+            }
+        }
+    }
+}
+
+fn next_boundary(now: u64, period: u64) -> Result<u64> {
+    if period == 0 {
+        return Err(anyhow!("Society period must be nonzero"));
+    }
+    now.checked_add(period - now % period)
+        .ok_or_else(|| anyhow!("Society deadline overflow"))
+}
+
+async fn scheduled_boundary(at: &ChainBlock, entry: &str, now: u64, period: u64) -> Result<u64> {
+    match fetch_at(at, "Society", entry).await {
+        Ok(Some(value)) => value_u64(&value, entry),
+        Ok(None) => Err(anyhow!("Society::{entry} is uninitialized")),
+        // pallet-society 23 uses System block modulo; newer pallets store the schedule.
+        Err(err) if is_missing_storage_metadata(&err, "Society", entry) => {
+            next_boundary(now, period)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn society_timing(at: &ChainBlock) -> Result<SocietyTiming> {
+    let constant = |name: &str| -> Result<u64> {
+        let value = at
+            .constants()
+            .entry(subxt::dynamic::constant::<Value>("Society", name))?;
+        let number = value_u64(&value, name)?;
+        if number == 0 {
+            return Err(anyhow!("Society::{name} must be nonzero"));
+        }
+        Ok(number)
+    };
+    let voting = constant("VotingPeriod")?;
+    let claim = constant("ClaimPeriod")?;
+    let challenge = constant("ChallengePeriod")?;
+    let rotation = voting
+        .checked_add(claim)
+        .ok_or_else(|| anyhow!("Society period overflow"))?;
+    // Kusama's migrated Society uses RelaychainDataProvider, not Asset Hub block heights.
+    let now = match fetch_at(at, "ParachainSystem", "LastRelayChainBlockNumber").await {
+        Ok(Some(value)) => value_u64(&value, "LastRelayChainBlockNumber")?,
+        Ok(None) => return Err(anyhow!("relay block number is uninitialized")),
+        Err(err)
+            if is_missing_storage_metadata(
+                &err,
+                "ParachainSystem",
+                "LastRelayChainBlockNumber",
+            ) =>
+        {
+            at.block_number()
+        }
+        Err(err) => return Err(err),
+    };
+    let next_intake = scheduled_boundary(at, "NextIntakeAt", now, rotation).await?;
+    let next_challenge = scheduled_boundary(at, "NextChallengeAt", now, challenge).await?;
+    if next_intake <= now || next_challenge <= now {
+        return Err(anyhow!(
+            "Society rotation is overdue; cannot predict reminder deadlines"
+        ));
+    }
+    Ok(SocietyTiming {
+        now,
+        voting,
+        claim,
+        rotation,
+        next_intake,
+        next_challenge,
+    })
+}
+
+fn required_u64(json: &JsonValue, field: &str) -> Result<u64> {
+    json.get(field)
+        .and_then(json_to_u128)
+        .and_then(|number| u64::try_from(number).ok())
+        .ok_or_else(|| anyhow!("missing or invalid Society candidacy {field}"))
+}
+
+fn candidate_drop_deadline(
+    json: &JsonValue,
+    round: u64,
+    timing: &SocietyTiming,
+) -> Result<Option<u64>> {
+    let candidate_round = required_u64(json, "round")?;
+    let tally = json
+        .get("tally")
+        .ok_or_else(|| anyhow!("missing Society candidacy tally"))?;
+    let approvals = required_u64(tally, "approvals")?;
+    let rejections = required_u64(tally, "rejections")?;
+    if candidate_round > round {
+        return Err(anyhow!("Society candidacy round exceeds RoundCount"));
+    }
+    // claim_membership has no expiry. drop_candidate requires clear_rejection
+    // and RoundCount > candidacy.round + 1 (pallet-society 23 and current SDK).
+    if u128::from(rejections) < (2 * u128::from(approvals)).max(1) {
+        return Ok(None);
+    }
+    let last_protected_round = candidate_round
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("Society candidate round overflow"))?;
+    let Some(rounds_remaining) = last_protected_round.checked_sub(round) else {
+        return Ok(None);
+    };
+    let deadline = rounds_remaining
+        .checked_mul(timing.rotation)
+        .and_then(|offset| timing.next_intake.checked_add(offset))
+        .ok_or_else(|| anyhow!("Society candidacy deadline overflow"))?;
+    Ok((deadline > timing.now).then_some(deadline))
+}
+
+fn decode_account(json: &JsonValue) -> Option<[u8; 32]> {
+    let items = json.as_array()?;
+    // AccountId32 is a SCALE newtype and may serialize as a one-field tuple.
+    if items.len() == 1 {
+        return decode_account(&items[0]);
+    }
+    let mut account = [0u8; 32];
+    if items.len() != account.len() {
+        return None;
+    }
+    for (byte, item) in account.iter_mut().zip(items) {
+        *byte = u8::try_from(item.as_u64()?).ok()?;
+    }
+    Some(account)
+}
+
+fn account_field(json: &JsonValue, field: &str) -> Option<[u8; 32]> {
+    decode_account(json.get(field)?)
+}
+
+fn decode_defender(json: &JsonValue) -> Result<String> {
+    let fields = json
+        .as_array()
+        .filter(|fields| fields.len() == 3)
+        .ok_or_else(|| anyhow!("invalid Society::Defending tuple"))?;
+    let account =
+        decode_account(&fields[0]).ok_or_else(|| anyhow!("invalid Society::Defending account"))?;
+    Ok(encode_account_id(&account, KUSAMA_SS58_PREFIX))
+}
+
 fn parse_society_event(
     block_number: u64,
     block_hash: [u8; 32],
@@ -578,7 +866,7 @@ fn parse_society_event(
 ) -> Option<SocietyEvent> {
     match event_name {
         "Bid" => {
-            let account = find_account_ids(json).into_iter().next()?;
+            let account = account_field(json, "candidate_id")?;
             Some(SocietyEvent::Bid {
                 id: SocietyEventId {
                     block_hash,
@@ -587,11 +875,11 @@ fn parse_society_event(
                 },
                 block_number,
                 address: encode_account_id(&account, KUSAMA_SS58_PREFIX),
-                bid_plancks: find_u128_by_key(json, "offer").unwrap_or_default(),
+                bid_plancks: json.get("offer").and_then(json_to_u128)?,
             })
         }
         "Unbid" => {
-            let account = find_account_ids(json).into_iter().next()?;
+            let account = account_field(json, "candidate")?;
             Some(SocietyEvent::Unbid {
                 id: SocietyEventId {
                     block_hash,
@@ -602,6 +890,28 @@ fn parse_society_event(
                 address: encode_account_id(&account, KUSAMA_SS58_PREFIX),
             })
         }
+        "Vote" => Some(SocietyEvent::CandidateVote {
+            id: SocietyEventId {
+                block_hash,
+                event_index,
+                kind: SocietyEventKind::CandidateVote,
+            },
+            block_number,
+            voter: encode_account_id(&account_field(json, "voter")?, KUSAMA_SS58_PREFIX),
+            candidate: encode_account_id(&account_field(json, "candidate")?, KUSAMA_SS58_PREFIX),
+            approve: json.get("vote")?.as_bool()?,
+        }),
+        "DefenderVote" => Some(SocietyEvent::DefenderVote {
+            id: SocietyEventId {
+                block_hash,
+                event_index,
+                kind: SocietyEventKind::DefenderVote,
+            },
+            block_number,
+            voter: encode_account_id(&account_field(json, "voter")?, KUSAMA_SS58_PREFIX),
+            defender: None,
+            approve: json.get("vote")?.as_bool()?,
+        }),
         _ => None,
     }
 }
@@ -989,7 +1299,7 @@ pub mod tests {
     fn parses_society_bid_and_unbid_events() {
         let account = [7u8; 32];
         let block_hash = [9u8; 32];
-        let json = serde_json::json!({"who": account, "offer": "5000000000000"});
+        let json = serde_json::json!({"candidate_id": account, "offer": "5000000000000"});
 
         let bid = parse_society_event(42, block_hash, 3, "Bid", &json).unwrap();
         assert!(matches!(
@@ -1008,7 +1318,7 @@ pub mod tests {
             block_hash,
             4,
             "Unbid",
-            &serde_json::json!({"who": account}),
+            &serde_json::json!({"candidate": account}),
         )
         .unwrap();
         assert!(matches!(
@@ -1043,5 +1353,173 @@ pub mod tests {
             "Identity",
             "IdentityOf"
         ));
+    }
+}
+
+#[cfg(test)]
+mod reminder_decoder_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn timing(now: u64) -> SocietyTiming {
+        SocietyTiming {
+            now,
+            voting: 5,
+            claim: 2,
+            rotation: 7,
+            next_intake: next_boundary(now, 7).unwrap(),
+            next_challenge: next_boundary(now, 11).unwrap(),
+        }
+    }
+
+    #[test]
+    fn vote_decoders_preserve_both_directions_and_named_participants() {
+        let voter = [9u8; 32];
+        let candidate = [1u8; 32];
+        for approve in [true, false] {
+            let event = parse_society_event(
+                42,
+                [3; 32],
+                7,
+                "Vote",
+                &json!({"candidate": candidate, "voter": voter, "vote": approve}),
+            )
+            .unwrap();
+            assert_eq!(event.id().kind, SocietyEventKind::CandidateVote);
+            assert!(matches!(
+                event,
+                SocietyEvent::CandidateVote { voter: v, candidate: c, approve: a, .. }
+                    if v == encode_account_id(&voter, 2)
+                    && c == encode_account_id(&candidate, 2) && a == approve
+            ));
+            let event = parse_society_event(
+                42,
+                [3; 32],
+                8,
+                "DefenderVote",
+                &json!({"voter": voter, "vote": approve}),
+            )
+            .unwrap();
+            assert_eq!(event.id().kind, SocietyEventKind::DefenderVote);
+            assert!(
+                matches!(event, SocietyEvent::DefenderVote { defender: None, approve: a, .. } if a == approve)
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_events_never_fabricate_accounts_amounts_or_votes() {
+        let account = [1u8; 32];
+        for payload in [
+            json!({"voter": account, "candidate": account}),
+            json!({"voter": account, "candidate": account, "vote": "false"}),
+            json!({"voter": account, "unrelated": account, "vote": false}),
+            json!({"voter": ([256; 32]), "candidate": account, "vote": false}),
+        ] {
+            assert!(parse_society_event(1, [0; 32], 0, "Vote", &payload).is_none());
+        }
+        assert!(
+            parse_society_event(1, [0; 32], 0, "Bid", &json!({"candidate_id": account})).is_none()
+        );
+        assert!(
+            parse_society_event(1, [0; 32], 0, "Unbid", &json!({"unrelated": account})).is_none()
+        );
+    }
+
+    #[test]
+    fn dynamic_scale_fields_decode_without_account_reordering() {
+        let value = Value::named_composite([
+            (
+                "candidate",
+                Value::unnamed_composite([Value::from_bytes([1u8; 32])]),
+            ),
+            (
+                "voter",
+                Value::unnamed_composite([Value::from_bytes([9u8; 32])]),
+            ),
+            ("vote", Value::bool(false)),
+        ]);
+        let event =
+            parse_society_event(1, [0; 32], 0, "Vote", &value_to_json(value).unwrap()).unwrap();
+        assert!(matches!(
+            event,
+            SocietyEvent::CandidateVote { approve: false, .. }
+        ));
+        let defender = json!([([7u8; 32]), ([8u8; 32]), {"approvals": 0, "rejections": 1}]);
+        assert_eq!(
+            decode_defender(&defender).unwrap(),
+            encode_account_id(&[7; 32], 2)
+        );
+        assert!(decode_defender(&json!({"skeptic": ([8u8; 32])})).is_err());
+    }
+
+    #[test]
+    fn candidate_deadline_is_end_of_subsequent_round_not_claim_end() {
+        let rejected = json!({"round": 10, "tally": {"approvals": 1, "rejections": 2}});
+        assert_eq!(
+            candidate_drop_deadline(&rejected, 10, &timing(72)).unwrap(),
+            Some(84)
+        );
+        assert_eq!(
+            candidate_drop_deadline(&rejected, 11, &timing(83)).unwrap(),
+            Some(84)
+        );
+        assert_eq!(
+            candidate_drop_deadline(&rejected, 12, &timing(84)).unwrap(),
+            None
+        );
+        let mut expired = timing(84);
+        expired.next_intake = 84;
+        assert_eq!(
+            candidate_drop_deadline(&rejected, 11, &expired).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn approved_tied_and_not_clearly_rejected_candidates_have_no_expiry() {
+        for (approvals, rejections) in [(2, 1), (0, 0), (1, 1), (2, 3)] {
+            let candidate =
+                json!({"round": 10, "tally": {"approvals": approvals, "rejections": rejections}});
+            assert_eq!(
+                candidate_drop_deadline(&candidate, 10, &timing(72)).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_candidacy_is_an_error_not_an_empty_reminder_list() {
+        for candidate in [
+            json!({"round": 10}),
+            json!({"tally": {"approvals": 1, "rejections": 2}}),
+            json!({"round": 10, "tally": {"approvals": 1}}),
+            json!({"round": 11, "tally": {"approvals": 1, "rejections": 2}}),
+        ] {
+            assert!(candidate_drop_deadline(&candidate, 10, &timing(72)).is_err());
+        }
+    }
+
+    #[test]
+    fn runtime_constants_control_period_and_challenge_boundaries() {
+        let vote = timing(4).period();
+        assert_eq!(vote.kind, CandidatePeriodKind::Voting);
+        assert_eq!(vote.voting_blocks_left, 1);
+        let claim = timing(5).period();
+        assert_eq!(claim.kind, CandidatePeriodKind::Claim);
+        assert_eq!(claim.claim_blocks_left, 2);
+        assert_eq!(next_boundary(11, 11).unwrap(), 22);
+        assert!(next_boundary(1, 0).is_err());
+        assert!(next_boundary(u64::MAX, 7).is_err());
+    }
+
+    #[tokio::test]
+    async fn unsupported_snapshot_fails_explicitly() {
+        assert!(
+            tests::FakeChain::default()
+                .reminder_snapshot()
+                .await
+                .is_err()
+        );
     }
 }
