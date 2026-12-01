@@ -540,7 +540,9 @@ mod tests {
         let mut direct = joined("!direct:test", json!([]), json!([]));
         direct["join"]["!direct:test"]["state"]["events"] = json!([]);
         assert!(dm.plan(&rooms(direct), true, "!", &society).await.is_empty());
-        let actions = messages(&mut dm, &society, "!direct:test", json!([text("$ping", ALICE, "!ping")])).await;
+        let mut command = joined("!direct:test", json!([]), json!([text("$ping", ALICE, "!ping")]));
+        command["join"]["!direct:test"]["state"]["events"] = json!([]);
+        let actions = dm.plan(&rooms(command), false, "!", &society).await;
         assert!(sent(&actions)[0].starts_with("Pong"));
     }
 
