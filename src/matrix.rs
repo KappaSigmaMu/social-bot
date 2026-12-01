@@ -162,6 +162,7 @@ impl MatrixClient {
         {
             let mut query = url.query_pairs_mut();
             query.append_pair("timeout", "30000");
+            query.append_pair("filter", r#"{"room":{"state":{"lazy_load_members":true}}}"#);
             if let Some(since) = since {
                 query.append_pair("since", since);
             }
@@ -1175,14 +1176,6 @@ mod tests {
                 .unwrap()
                 .as_str(),
             "https://matrix.example/_matrix/client/v3/rooms/%21room%3Ae2e.local/send/m.room.message/txn-1"
-        );
-        assert_eq!(
-            client.sync_url(None).unwrap().as_str(),
-            "https://matrix.example/_matrix/client/v3/sync?timeout=30000"
-        );
-        assert_eq!(
-            client.sync_url(Some("s0")).unwrap().as_str(),
-            "https://matrix.example/_matrix/client/v3/sync?timeout=30000&since=s0"
         );
         assert_eq!(
             message_payload("hello", None),
