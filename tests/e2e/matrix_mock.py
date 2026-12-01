@@ -40,7 +40,7 @@ class Handler(BaseHTTPRequestHandler):
                     "next_batch": state["next_batch"],
                     "sync_count": state["sync_count"],
                     "initial_sync_count": state["initial_sync_count"],
-                    "queued_events": len(state["events"]),
+                    "retained_events": len(state["events"]),
                     "sent_messages": len(state["sent"]),
                 }
             self.json_response(
@@ -51,19 +51,18 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/_matrix/client/v3/sync":
             query = urllib.parse.parse_qs(parsed.query)
             since = query.get("since", [None])[0]
+            cursor = int(since[1:]) if since is not None else None
             if since is not None:
                 deadline = time.time() + 0.5
                 while time.time() < deadline:
                     with state_lock:
-                        if state["events"]:
+                        if state["next_batch"] > cursor:
                             break
                     time.sleep(0.05)
             with state_lock:
                 events = []
                 if since is not None:
-                    events = list(state["events"])
-                    state["events"] = []
-                state["next_batch"] += 1
+                    events = [event for sequence, event in state["events"] if sequence > cursor]
                 state["sync_count"] += 1
                 if since is None:
                     state["initial_sync_count"] += 1
@@ -115,7 +114,8 @@ class Handler(BaseHTTPRequestHandler):
                 for key in ("unsigned", "redacts"):
                     if key in payload:
                         event[key] = payload[key]
-                state["events"].append(event)
+                state["next_batch"] += 1
+                state["events"].append((state["next_batch"], event))
             self.json_response({"queued": True, "event_id": event_id})
             return
 
