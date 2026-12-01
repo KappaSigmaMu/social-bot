@@ -80,6 +80,7 @@ DMs suit the `!set_address` signature flow. Proof of ink stays in the Society ro
 The bot declines invites to public rooms. It leaves tracked DMs when they grow beyond two members or the other person leaves.
 Existing rooms are adopted only when marked direct by membership or `m.direct` account data, with at most two members.
 The configured Society room and `PROTECTED_ROOMS` are never handled as DMs or automatically left.
+Accepted DMs remain available after restarting the bot.
 It ignores its own messages, non-text events, plain chat, and commands longer than `DM_MAX_MESSAGE_LEN`.
 
 The bot has no end-to-end encryption, and Element encrypts new DMs by default.
