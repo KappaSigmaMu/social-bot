@@ -11,6 +11,9 @@ use std::sync::Arc;
 use tokio::time::{Duration, sleep};
 use tracing::{error, info};
 
+mod dm;
+pub use dm::Dm;
+
 #[derive(Clone)]
 pub struct MatrixClient {
     http: Client,
@@ -365,6 +368,7 @@ impl MatrixClient {
         prefix: &str,
         society: Arc<Society<C>>,
         notifications: Arc<crate::notifications::Notifications>,
+        mut dm: Dm,
     ) -> Result<()>
     where
         C: ChainData + 'static,
@@ -373,14 +377,18 @@ impl MatrixClient {
         loop {
             match self.sync(since.as_deref()).await {
                 Ok(sync) => {
-                    if since.is_none() {
-                        since = Some(sync.next_batch);
+                    let initial = since.is_none();
+                    since = Some(sync.next_batch);
+                    self.process_dm_sync(&mut dm, &sync.rooms, initial, prefix, society.as_ref()).await;
+                    if initial {
                         continue;
                     }
-                    since = Some(sync.next_batch);
                     if let Some(joined_room) = sync.rooms.join.get(room_id) {
                         for event in &joined_room.timeline.events {
                             if event.sender == self.user_id {
+                                continue;
+                            }
+                            if !self.admit_main_event(&mut dm, room_id, prefix, event).await {
                                 continue;
                             }
                             match self.process_poi(room_id, prefix, society.as_ref(), &notifications, event).await {
@@ -691,11 +699,19 @@ struct RoomAliasResponse {
 struct Rooms {
     #[serde(default)]
     join: HashMap<String, JoinedRoom>,
+    #[serde(default)]
+    invite: HashMap<String, dm::InvitedRoom>,
+    #[serde(default)]
+    leave: HashMap<String, serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]
 struct JoinedRoom {
     timeline: Timeline,
+    #[serde(default)]
+    state: dm::StateEvents,
+    #[serde(default)]
+    summary: dm::RoomSummary,
 }
 
 #[derive(Debug, Deserialize)]
@@ -714,6 +730,8 @@ struct RoomEvent {
     event_id: Option<String>,
     sender: String,
     #[serde(default)]
+    state_key: Option<String>,
+    #[serde(default)]
     origin_server_ts: Option<u64>,
     #[serde(default)]
     content: MessageContent,
@@ -722,6 +740,7 @@ struct RoomEvent {
 #[derive(Debug, Default, Deserialize)]
 struct MessageContent {
     msgtype: Option<String>,
+    membership: Option<String>,
     url: Option<String>,
     body: Option<String>,
     #[serde(rename = "m.relates_to")]
