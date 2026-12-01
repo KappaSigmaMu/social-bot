@@ -317,6 +317,47 @@ impl MatrixClient {
         }
         Ok(url)
     }
+    async fn fetch_room_event(&self, room_id: &str, event_id: &str) -> Result<RoomEvent> {
+        let url = self.homeserver.join(&format!(
+            "/_matrix/client/v3/rooms/{}/event/{}", url_escape(room_id), url_escape(event_id),
+        ))?;
+        Ok(self.http.get(url).bearer_auth(&self.token).send().await?
+            .error_for_status().context("fetching replied-to Matrix event")?.json().await?)
+    }
+
+    async fn process_poi<C: ChainData>(
+        &self, room_id: &str, prefix: &str, society: &Society<C>,
+        notifications: &crate::notifications::Notifications, event: &RoomEvent,
+    ) -> Result<bool> {
+        if let Some(media) = event.poi_media() {
+            notifications.handle_media(society, media).await?;
+            return Ok(true);
+        }
+        let Some(body) = event.command_body() else { return Ok(false); };
+        let Some(command) = body.strip_prefix(prefix) else { return Ok(false); };
+        let mut parts = command.split_whitespace();
+        if parts.next() != Some("poi") {
+            return Ok(false);
+        }
+        let (address, reply) = match (parts.next(), parts.next(), event.reply_event_id()) {
+            (Some(address), None, Some(reply)) => (address, reply),
+            _ => {
+                self.reply_to_event(room_id, &format!("Post an image or video in the current round thread from your linked account, or reply to that media with `{prefix}poi <address>`."), event).await?;
+                return Ok(true);
+            }
+        };
+        let replied = self.fetch_room_event(room_id, reply).await?;
+        let response = match replied.poi_media() {
+            Some(media) if replied.event_id.as_deref() == Some(reply)
+                && event.thread_root().is_none_or(|root| root == media.root) => {
+                notifications.handle_poi(society, address, media).await?
+            }
+            _ => "Reply to an image or video in the current round thread.".to_owned(),
+        };
+        self.reply_to_event(room_id, &response, event).await?;
+        Ok(true)
+    }
+
 
     pub async fn run<C>(
         &self,
@@ -342,6 +383,15 @@ impl MatrixClient {
                             if event.sender == self.user_id {
                                 continue;
                             }
+                            match self.process_poi(room_id, prefix, society.as_ref(), &notifications, event).await {
+                                Ok(true) => continue,
+                                Ok(false) => {}
+                                Err(err) => {
+                                    error!(?err, "PoI processing failed");
+                                    let _ = self.reply_to_event(room_id, "Could not record PoI. Please retry your media reply.", event).await;
+                                    continue;
+                                }
+                            }
                             let Some(body) = event.command_body() else {
                                 continue;
                             };
@@ -351,23 +401,6 @@ impl MatrixClient {
                                 message = body,
                                 "received Matrix message"
                             );
-                            match notifications
-                                .handle_poi(
-                                    society.as_ref(),
-                                    prefix,
-                                    &event.sender,
-                                    body,
-                                    event.thread_root(),
-                                )
-                                .await
-                            {
-                                Ok(true) => continue,
-                                Ok(false) => {}
-                                Err(err) => {
-                                    error!(?err, "PoI confirmation failed");
-                                    continue;
-                                }
-                            }
                             match handle_command(
                                 society.as_ref(),
                                 prefix,
@@ -688,6 +721,8 @@ struct RoomEvent {
 
 #[derive(Debug, Default, Deserialize)]
 struct MessageContent {
+    msgtype: Option<String>,
+    url: Option<String>,
     body: Option<String>,
     #[serde(rename = "m.relates_to")]
     relates_to: Option<MessageRelation>,
@@ -699,6 +734,20 @@ struct MessageContent {
 struct MessageRelation {
     rel_type: Option<String>,
     event_id: Option<String>,
+    #[serde(rename = "m.in_reply_to")]
+    in_reply_to: Option<ReplyRelation>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplyRelation {
+    event_id: String,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PoiMedia<'a> {
+    pub root: &'a str,
+    pub event_id: &'a str,
+    pub sender: &'a str,
 }
 
 impl RoomEvent {
@@ -714,7 +763,12 @@ impl RoomEvent {
         {
             return None;
         }
-        self.content.body.as_deref()
+        let body = self.content.body.as_deref()?;
+        if self.reply_event_id().is_some() && body.starts_with("> ") {
+            body.split_once("\n\n").map(|(_, command)| command)
+        } else {
+            Some(body)
+        }
     }
 
     fn thread_root(&self) -> Option<&str> {
@@ -722,6 +776,110 @@ impl RoomEvent {
         (relation.rel_type.as_deref() == Some("m.thread"))
             .then_some(relation.event_id.as_deref())
             .flatten()
+    }
+
+    fn reply_event_id(&self) -> Option<&str> {
+        self.content.relates_to.as_ref()?.in_reply_to.as_ref().map(|reply| reply.event_id.as_str())
+    }
+
+    fn poi_media(&self) -> Option<PoiMedia<'_>> {
+        self.command_body()?;
+        if !matches!(self.content.msgtype.as_deref(), Some("m.image" | "m.video"))
+            || !self.content.url.as_deref().is_some_and(|url| url.starts_with("mxc://"))
+        {
+            return None;
+        }
+        Some(PoiMedia { root: self.thread_root()?, event_id: self.event_id.as_deref()?, sender: &self.sender })
+    }
+}
+
+#[cfg(test)]
+mod poi_tests {
+    use super::*;
+    use crate::notifications::{Notifications, tests::{mock_matrix, poi_test_society, UNLINKED}};
+
+    fn media(msgtype: &str) -> serde_json::Value {
+        json!({"type": "m.room.message", "event_id": "$media", "sender": "@candidate:test",
+            "content": {"msgtype": msgtype, "body": "ink", "url": "mxc://test/photo",
+                "m.relates_to": {"rel_type": "m.thread", "event_id": "$active"}}})
+    }
+
+    #[test]
+    fn only_original_thread_images_and_videos_are_evidence() {
+        for msgtype in ["m.image", "m.video"] {
+            let event: RoomEvent = serde_json::from_value(media(msgtype)).unwrap();
+            assert!(event.poi_media().is_some());
+        }
+        for msgtype in ["m.file", "m.audio", "m.text"] {
+            let event: RoomEvent = serde_json::from_value(media(msgtype)).unwrap();
+            assert!(event.poi_media().is_none());
+        }
+        let mut invalid = Vec::new();
+        let mut event = media("m.image");
+        event["unsigned"] = json!({"redacted_because": {}});
+        invalid.push(event);
+        let mut event = media("m.image");
+        event["content"]["m.new_content"] = json!({});
+        invalid.push(event);
+        let mut event = media("m.image");
+        event["content"]["m.relates_to"]["rel_type"] = json!("m.replace");
+        invalid.push(event);
+        let mut event = media("m.image");
+        event["content"]["m.relates_to"] = json!({});
+        invalid.push(event);
+        let mut event = media("m.image");
+        event["content"]["url"] = json!("https://example.org/image");
+        invalid.push(event);
+        for value in invalid {
+            assert!(serde_json::from_value::<RoomEvent>(value).unwrap().poi_media().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn poi_reply_fetches_media_and_records_unlinked_candidate() {
+        let (matrix, requests) = mock_matrix(vec![
+            (200, r#"{"type":"m.room.message","event_id":"$media","sender":"@uploader:test","content":{"body":"ink","msgtype":"m.image","url":"mxc://test/photo","m.relates_to":{"rel_type":"m.thread","event_id":"$active"}}}"#),
+            (200, r#"{"event_id":"$reply"}"#),
+        ]);
+        let society = poi_test_society();
+        let store = society.notification_store();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let monday = (now - 4 * 86_400) / 604_800 * 604_800 + 4 * 86_400;
+        store.lock().unwrap().set_weekly_thread("!room:test", monday, "$active").unwrap();
+        let notifications = Notifications::new(matrix.clone(), "!room:test".into(), store.clone());
+        let event: RoomEvent = serde_json::from_value(json!({
+            "type": "m.room.message", "event_id": "$command", "sender": "@helper:test",
+            "content": {"msgtype": "m.text", "body": format!("> <@uploader:test> ink\n\n!poi {UNLINKED}"),
+                "m.relates_to": {"rel_type": "m.thread", "event_id": "$active", "m.in_reply_to": {"event_id": "$media"}}}
+        })).unwrap();
+        assert!(matrix.process_poi("!room:test", "!", &society, &notifications, &event).await.unwrap());
+        assert!(store.lock().unwrap().media_poi_confirmed("!room:test", "$active", 7, UNLINKED).unwrap());
+        let fetch = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(fetch.0.starts_with("GET /_matrix/client/v3/rooms/%21room%3Atest/event/%24media "));
+        let reply = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(reply.1["body"].as_str().unwrap().contains("media recorded"));
+        assert_eq!(reply.1["m.relates_to"]["event_id"], "$active");
+    }
+
+    #[tokio::test]
+    async fn poi_reply_to_text_cannot_confirm_media() {
+        let (matrix, requests) = mock_matrix(vec![
+            (200, r#"{"type":"m.room.message","event_id":"$text","sender":"@uploader:test","content":{"body":"ink","msgtype":"m.text","m.relates_to":{"rel_type":"m.thread","event_id":"$active"}}}"#),
+            (200, r#"{"event_id":"$reply"}"#),
+        ]);
+        let society = poi_test_society();
+        let store = society.notification_store();
+        let notifications = Notifications::new(matrix.clone(), "!room:test".into(), store.clone());
+        let event: RoomEvent = serde_json::from_value(json!({
+            "type": "m.room.message", "event_id": "$command", "sender": "@helper:test",
+            "content": {"msgtype": "m.text", "body": format!("!poi {UNLINKED}"),
+                "m.relates_to": {"rel_type": "m.thread", "event_id": "$active", "m.in_reply_to": {"event_id": "$text"}}}
+        })).unwrap();
+        assert!(matrix.process_poi("!room:test", "!", &society, &notifications, &event).await.unwrap());
+        assert!(!store.lock().unwrap().media_poi_confirmed("!room:test", "$active", 7, UNLINKED).unwrap());
+        requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let reply = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(reply.1["body"].as_str().unwrap().contains("Reply to an image or video"));
     }
 }
 

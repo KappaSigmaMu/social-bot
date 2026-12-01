@@ -13,4 +13,5 @@ pub mod overrides_import;
 pub mod reminders;
 pub mod room_archive;
 pub mod ss58;
+mod signatures;
 pub mod store;

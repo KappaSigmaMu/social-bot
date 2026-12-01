@@ -115,6 +115,16 @@ where
         ))
     }
 
+    pub async fn get_candidate_addresses(&self) -> Result<Vec<String>> {
+        Ok(self
+            .chain
+            .candidates_raw()
+            .await?
+            .into_iter()
+            .map(|candidate| candidate.address_or_handle)
+            .collect())
+    }
+
     pub async fn get_candidates(&self) -> Result<Vec<Candidate>> {
         let mut candidates = self.chain.candidates_raw().await?;
         for candidate in &mut candidates {

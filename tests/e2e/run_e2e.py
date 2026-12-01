@@ -131,7 +131,7 @@ def main():
     assert "m.relates_to" not in root["content"], root
     assert root["event_id"], root
     assert_no_response("non-command Matrix message", "hello bot")
-    assert_no_response("PoI outside the weekly thread", "!poi")
+    assert_command("PoI needs media", "!poi", contains_all("reply to that media", "!poi <address>"))
     assert_command(
         "ping inside weekly thread",
         "!ping",
@@ -186,19 +186,19 @@ def main():
             contains_all("Member", "· Address:"),
         ),
         (
-            "address override write",
+            "address ownership challenge",
             f"!set_address {KNOWN_KUSAMA_ADDRESS}",
-            contains_all("Linked", KNOWN_KUSAMA_ADDRESS),
+            contains_all("Sign this exact UTF-8 message", "Nonce:", KNOWN_KUSAMA_ADDRESS),
         ),
         (
-            "address override read",
+            "unsigned challenge does not link address",
             "!me",
-            contains_all("Member", KNOWN_KUSAMA_ADDRESS),
+            contains_all("No address linked yet"),
         ),
         (
-            "address override delete",
+            "cancel address challenge",
             "!unset_address",
-            contains_all("Removed address link"),
+            contains_all("No address link to remove"),
         ),
     ]
 

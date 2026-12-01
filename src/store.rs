@@ -35,17 +35,37 @@ impl OverrideStore {
                 notification_key TEXT NOT NULL,
                 PRIMARY KEY (room, notification_key)
             );
-            CREATE TABLE IF NOT EXISTS poi_confirmations (
+            CREATE TABLE IF NOT EXISTS signed_accounts (
+                address TEXT PRIMARY KEY,
+                matrix_handle TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS address_challenges (
+                matrix_handle TEXT PRIMARY KEY,
+                address TEXT NOT NULL,
+                message TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS media_poi (
                 room TEXT NOT NULL,
+                root TEXT NOT NULL,
                 cycle TEXT NOT NULL,
                 address TEXT NOT NULL,
-                PRIMARY KEY (room, cycle, address)
+                event_id TEXT NOT NULL,
+                PRIMARY KEY (room, root, cycle, address)
             );",
         )?;
         Ok(())
     }
 
     pub fn set_matrix_handle(&self, address: &str, matrix_handle: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO signed_accounts (address, matrix_handle) VALUES (?1, ?2)",
+            params![address, matrix_handle],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_imported_matrix_handle(&self, address: &str, matrix_handle: &str) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO accounts (address, matrix_handle) VALUES (?1, ?2)",
             params![address, matrix_handle],
@@ -54,17 +74,66 @@ impl OverrideStore {
     }
 
     pub fn unset_by_matrix_handle(&self, matrix_handle: &str) -> Result<bool> {
-        let rows = self.conn.execute(
-            "DELETE FROM accounts WHERE matrix_handle = ?1",
-            params![matrix_handle],
-        )?;
+        let tx = self.conn.unchecked_transaction()?;
+        let rows = tx.execute("DELETE FROM signed_accounts WHERE matrix_handle = ?1", [matrix_handle])?
+            + tx.execute("DELETE FROM accounts WHERE matrix_handle = ?1", [matrix_handle])?;
+        tx.execute("DELETE FROM address_challenges WHERE matrix_handle = ?1", [matrix_handle])?;
+        tx.commit()?;
         Ok(rows > 0)
+    }
+
+    pub fn issue_address_challenge(&self, address: &str, sender: &str, now: u64) -> Result<String> {
+        let mut random = [0; 32];
+        getrandom::fill(&mut random).map_err(|err| anyhow::anyhow!("generating address nonce: {err}"))?;
+        let nonce = hex::encode(random);
+        let message = format!("Kappa Sigma Mu Matrix address link\nMatrix user: {sender}\nKusama address: {address}\nNonce: {nonce}");
+        self.conn.execute(
+            "INSERT OR REPLACE INTO address_challenges (matrix_handle, address, message, expires_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![sender, address, message, now + 600],
+        )?;
+        Ok(message)
+    }
+
+    pub fn verify_address_challenge(&self, address: &str, sender: &str, signature: &str, now: u64) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let message: Option<String> = tx.query_row(
+            "SELECT message FROM address_challenges WHERE matrix_handle = ?1 AND address = ?2 AND expires_at > ?3",
+            params![sender, address, now], |row| row.get(0),
+        ).optional()?;
+        let Some(message) = message else { return Ok(false); };
+        if !crate::signatures::verify(address, &message, signature) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO signed_accounts (address, matrix_handle) VALUES (?1, ?2)",
+            params![address, sender],
+        )?;
+        tx.execute("DELETE FROM address_challenges WHERE matrix_handle = ?1", [sender])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn media_poi_confirmed(&self, room: &str, root: &str, cycle: u64, address: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM media_poi WHERE room = ?1 AND root = ?2 AND cycle = ?3 AND address = ?4)",
+            params![room, root, cycle.to_string(), address], |row| row.get(0),
+        )?)
+    }
+
+    pub fn confirm_media_poi(&self, room: &str, root: &str, cycle: u64, address: &str, event_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO media_poi (room, root, cycle, address, event_id) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (room, root, cycle, address) DO NOTHING",
+            params![room, root, cycle.to_string(), address, event_id],
+        )?;
+        Ok(())
     }
 
     pub fn matrix_handle_for_address(&self, address: &str) -> Result<Option<String>> {
         let mut statement = self
             .conn
-            .prepare("SELECT matrix_handle FROM accounts WHERE address = ?1")?;
+            .prepare("SELECT matrix_handle FROM signed_accounts WHERE address = ?1")?;
         let result = statement.query_row(params![address], |row| row.get(0));
         match result {
             Ok(value) => Ok(Some(value)),
@@ -76,7 +145,7 @@ impl OverrideStore {
     pub fn address_for_matrix_handle(&self, matrix_handle: &str) -> Result<Option<String>> {
         let mut statement = self
             .conn
-            .prepare("SELECT address FROM accounts WHERE matrix_handle = ?1")?;
+            .prepare("SELECT address FROM signed_accounts WHERE matrix_handle = ?1")?;
         let result = statement.query_row(params![matrix_handle], |row| row.get(0));
         match result {
             Ok(value) => Ok(Some(value)),
@@ -88,7 +157,7 @@ impl OverrideStore {
     pub fn list_overrides(&self) -> Result<Vec<(String, String)>> {
         let mut statement = self
             .conn
-            .prepare("SELECT address, matrix_handle FROM accounts ORDER BY matrix_handle")?;
+            .prepare("SELECT address, matrix_handle FROM signed_accounts UNION SELECT address, matrix_handle FROM accounts ORDER BY matrix_handle")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
@@ -134,27 +203,14 @@ impl OverrideStore {
         Ok(())
     }
 
-    pub fn poi_confirmed(&self, room: &str, cycle: u64, address: &str) -> Result<bool> {
-        self.conn
-            .query_row(
-                "SELECT EXISTS (
-                    SELECT 1 FROM poi_confirmations
-                    WHERE room = ?1 AND cycle = ?2 AND address = ?3
-                )",
-                params![room, cycle.to_string(), address],
-                |row| row.get(0),
-            )
-            .map_err(Into::into)
+    pub fn legacy_matrix_handle_for_address(&self, address: &str) -> Result<Option<String>> {
+        self.conn.query_row(
+            "SELECT matrix_handle FROM accounts WHERE address = ?1",
+            [address],
+            |row| row.get(0),
+        ).optional().map_err(Into::into)
     }
 
-    pub fn confirm_poi(&self, room: &str, cycle: u64, address: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO poi_confirmations (room, cycle, address) VALUES (?1, ?2, ?3)
-             ON CONFLICT (room, cycle, address) DO NOTHING",
-            params![room, cycle.to_string(), address],
-        )?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -240,17 +296,16 @@ mod tests {
     }
 
     #[test]
-    fn poi_confirmations_are_idempotent_and_isolated_by_room_cycle_and_defender() {
+    fn media_poi_is_isolated_by_room_thread_cycle_and_account() {
         let store = store();
-        assert!(!store.poi_confirmed("room", 0, "defender").unwrap());
-        store.confirm_poi("room", 0, "defender").unwrap();
-        store.confirm_poi("room", 0, "defender").unwrap();
-        assert!(store.poi_confirmed("room", 0, "defender").unwrap());
-        assert!(!store.poi_confirmed("other-room", 0, "defender").unwrap());
-        assert!(!store.poi_confirmed("room", 1, "defender").unwrap());
-        assert!(!store.poi_confirmed("room", 0, "other-defender").unwrap());
-        store.confirm_poi("room", 1, "defender").unwrap();
-        assert!(store.poi_confirmed("room", 1, "defender").unwrap());
+        assert!(!store.media_poi_confirmed("room", "$root", 0, "defender").unwrap());
+        store.confirm_media_poi("room", "$root", 0, "defender", "$image").unwrap();
+        store.confirm_media_poi("room", "$root", 0, "defender", "$image").unwrap();
+        assert!(store.media_poi_confirmed("room", "$root", 0, "defender").unwrap());
+        assert!(!store.media_poi_confirmed("other", "$root", 0, "defender").unwrap());
+        assert!(!store.media_poi_confirmed("room", "$next", 0, "defender").unwrap());
+        assert!(!store.media_poi_confirmed("room", "$root", 1, "defender").unwrap());
+        assert!(!store.media_poi_confirmed("room", "$root", 0, "candidate").unwrap());
     }
 
     #[test]
@@ -281,7 +336,7 @@ mod tests {
                 store
                     .set_weekly_thread("room", value, &format!("${value}"))
                     .unwrap();
-                store.confirm_poi("room", value, "defender").unwrap();
+                store.confirm_media_poi("room", "$root", value, "defender", "$image").unwrap();
             }
             store.mark_notification_sent("room", "event").unwrap();
         }
@@ -292,15 +347,11 @@ mod tests {
                     store.weekly_thread("room", value).unwrap(),
                     Some(format!("${value}"))
                 );
-                assert!(store.poi_confirmed("room", value, "defender").unwrap());
-                assert!(
-                    !store
-                        .poi_confirmed("other-room", value, "defender")
-                        .unwrap()
-                );
+                assert!(store.media_poi_confirmed("room", "$root", value, "defender").unwrap());
+                assert!(!store.media_poi_confirmed("other-room", "$root", value, "defender").unwrap());
                 assert_eq!(store.weekly_thread("other-room", value).unwrap(), None);
             }
-            assert!(!store.poi_confirmed("room", 1, "defender").unwrap());
+            assert!(!store.media_poi_confirmed("room", "$root", 1, "defender").unwrap());
             assert!(store.notification_sent("room", "event").unwrap());
             assert!(!store.notification_sent("other-room", "event").unwrap());
             assert_eq!(
@@ -316,7 +367,7 @@ mod tests {
                     .unwrap()
             );
             assert!(store.notification_sent("room", "event").unwrap());
-            assert!(store.poi_confirmed("room", u64::MAX, "defender").unwrap());
+            assert!(store.media_poi_confirmed("room", "$root", u64::MAX, "defender").unwrap());
             assert_eq!(
                 store.weekly_thread("room", u64::MAX).unwrap(),
                 Some(format!("${}", u64::MAX))

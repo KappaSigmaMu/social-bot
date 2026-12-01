@@ -11,8 +11,8 @@ Commands use `!` by default; set `PREFIX` to change it.
 | Status | `!ping`, `!head`, `!period`, `!countdown` |
 | Society accounts | `!defender`, `!candidates [address]`, `!info <address>` |
 | Skeptics | `!skeptics`, `!skeptic` |
-| Matrix address links | `!set_address <address>`, `!unset_address`, `!me` |
-| Defender PoI self-report | `!poi` inside the current weekly thread |
+| Matrix address links | `!set_address <address> [signature]`, `!unset_address`, `!me` |
+| Proof of ink | Image/video in the current thread; `!poi <address>` replies attribute unlinked accounts |
 
 ### Automatic updates stay in one weekly thread
 
@@ -26,24 +26,35 @@ It sends at most one reminder when a deadline falls within approximately 24 hour
 Candidate reminders require at least one rejection vote and at least twice as many rejections as approvals.
 They warn before `RoundCount > candidacy.round + 1` permits `drop_candidate`; removal is not automatic.
 Already-droppable candidacies receive no reminder.
-Approved candidacies do not expire and receive no expiry or claim-deadline reminders.
+Approved candidacies do not expire, but still receive PoI reminders until they post media.
 Linked Matrix accounts receive explicit mentions; unlinked accounts appear as account text.
-PoI confirmations follow `ChallengeRoundCount`, independently of calendar weeks.
+PoI records are scoped to the room, thread, challenge round, and account.
 
-### Confirm PoI as a self-report
+### Link your address with a signature
 
-Reply `!poi` inside the **current weekly thread** from the Matrix account linked to the current defender.
-The bot records the report for that defender's challenge round and acknowledges it in the thread.
-Recorded confirmations suppress further PoI reminders for that challenge round.
-Outside the active thread, `!poi` produces no room reply.
+Send `!set_address <address>` to request a one-use challenge bound to your Matrix ID and Kusama address.
+Sign the exact message with your sr25519 account, then send `!set_address <address> <signature>`.
+The challenge expires after 10 minutes. Requesting another challenge invalidates the previous one.
+The response includes hex data for polkadot.js `signRaw` with type `bytes`; wallet `<Bytes>` wrapping is supported.
+Never send a seed phrase or private key.
 
-This is a self-report, not verification of external PoI or wallet ownership.
-Authorization relies on the resolved Matrix handle, including local address overrides.
-Do not treat `!set_address` or a PoI acknowledgment as cryptographic proof of identity.
+Unsigned historical overrides still receive mentions, with a reminder to re-verify using signed `!set_address`.
+They cannot authorize PoI or `!me`. On-chain Matrix identities still work without a local override.
+
+### Record proof of ink
+
+Defenders and candidates post an image or video in the current weekly thread from their linked Matrix ID.
+The bot records the media and stops PoI reminders for that account in that thread and challenge round.
+Approved candidates also need media, even with a 1–0 tally.
+
+For accounts without a known Matrix handle, anyone can reply to their media with `!poi <address>`.
+For known accounts, the media sender must match the resolved Matrix ID.
+Manual attribution does not verify wallet ownership. The bot records posts; it does not judge the ink.
+Plain `!poi`, edits, redacted messages, files, and posts outside the current thread do not count.
 
 ### Keep the database across restarts
 
-`DB_PATH` stores address overrides, room-scoped weekly roots, notification deduplication, and PoI confirmations.
+`DB_PATH` stores signed links, pending challenges, historical overrides, thread roots, notification deduplication, and PoI media records.
 Keep this SQLite database across restarts to reuse roots and retain reminder and confirmation state.
 Stable Matrix transaction IDs also prevent duplicate sends when a request is retried.
 
@@ -139,7 +150,7 @@ Expected results:
 
 - The bot replies in the configured room.
 - Read-only commands return live Kusama-backed data.
-- `!set_address` stores the Matrix handle override and `!me` uses it.
+- `!set_address` requests a challenge; only a valid signature stores the link used by `!me`.
 - After restarting the bot, the override is still present if you kept the same `DB_PATH`.
 
 Notes:
@@ -172,7 +183,7 @@ Reports are written to:
 
 ## Docker E2E
 
-The Docker e2e harness starts Chopsticks, a mock Matrix homeserver, the bot, and an assertion runner. It exercises Matrix command handling, live Kusama state reads through Chopsticks, and SQLite address overrides:
+The Docker e2e harness starts Chopsticks, a mock Matrix homeserver, the bot, and an assertion runner. It exercises Matrix commands, live Kusama reads, and unsigned address-link rejection:
 
 ```sh
 docker compose -f tests/e2e/docker-compose.yml up --build --abort-on-container-exit --exit-code-from e2e
@@ -283,5 +294,7 @@ cargo seed --input ./exports/kappasigmamulounge --db-path ./society_overrides.db
 ```
 
 `cargo seed` reads the export on disk only; it does not call Matrix. It defaults to `@societybot:matrix.org` for matching bot messages in the export. `--input` defaults to `./room-export`.
+
+Imported history remains available for mentions, but cannot authorize PoI or address links. Users must complete the signature challenge.
 
 Requires a Matrix token and room access for `cargo export` only.

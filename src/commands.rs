@@ -54,13 +54,30 @@ where
         }
         "head" => head_message(society.get_head_display().await?.as_deref()),
         "set_address" => {
+            let usage = format!("Usage: `{prefix}set_address <address> [signature]`");
             let Some(address) = parts.next() else {
-                return Ok(Some("Usage: `!set_address <address>`".to_owned()));
+                return Ok(Some(usage));
             };
-            if society.set_matrix_handle(address, sender)? {
-                format!("Linked `{address}` to {sender}.")
+            let signature = parts.next();
+            if parts.next().is_some() {
+                return Ok(Some(usage));
+            }
+            let Some(account) = crate::ss58::decode_account_id(address) else {
+                return Ok(Some(format!("Could not link `{address}`: invalid SS58 address.")));
+            };
+            let address = crate::ss58::encode_account_id(&account, 2);
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            let store = society.notification_store();
+            let store = store.lock().map_err(|_| anyhow::anyhow!("override store lock poisoned"))?;
+            if let Some(signature) = signature {
+                if store.verify_address_challenge(&address, sender, signature, now)? {
+                    format!("Linked `{address}` to {sender}.")
+                } else {
+                    format!("Invalid, expired, or already used signature. Request a fresh challenge with `{prefix}set_address {address}`.")
+                }
             } else {
-                format!("Could not link `{address}` to {sender}.")
+                let challenge = store.issue_address_challenge(&address, sender, now)?;
+                format!("Sign this exact UTF-8 message with your sr25519 Kusama account (expires in 10 minutes):\n\n{challenge}\n\nFor polkadot.js signRaw, use type `bytes` and data `0x{}`. Wallet `<Bytes>` wrapping is supported. Then send `{prefix}set_address {address} <signature>` from {sender}. Never send your seed or private key.", hex::encode(&challenge))
             }
         }
         "unset_address" => {
@@ -142,27 +159,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handles_set_and_me_commands() {
+    async fn handles_signed_set_and_me_commands() {
+        let key = schnorrkel::MiniSecretKey::from_bytes(&[7; 32]).unwrap()
+            .expand_to_keypair(schnorrkel::ExpansionMode::Ed25519);
+        let address = crate::ss58::encode_account_id(&key.public.to_bytes(), 2);
         let mut chain = FakeChain::default();
-        chain.members.insert(MEMBER.to_owned());
+        chain.members.insert(address.clone());
         let society = test_society(chain);
-
-        let response = handle_command(
-            &society,
-            "!",
-            "@testuser:matrix.org",
-            &format!("!set_address {MEMBER}"),
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(response.contains("Linked"));
-
-        let response = handle_command(&society, "!", "@testuser:matrix.org", "!me", None)
-            .await
-            .unwrap()
-            .unwrap();
+        let sender = "@testuser:matrix.org";
+        let response = handle_command(&society, "!", sender, &format!("!set_address {address}"), None)
+            .await.unwrap().unwrap();
+        assert_eq!(society.get_address_for_matrix_handle(sender).unwrap(), None);
+        let data = response.split("data `0x").nth(1).unwrap().split('`').next().unwrap();
+        let signature = key.sign_simple(b"substrate", &hex::decode(data).unwrap()).to_bytes();
+        let command = format!("!set_address {address} 0x{}", hex::encode(signature));
+        assert!(handle_command(&society, "!", sender, &command, None).await.unwrap().unwrap().contains("Linked"));
+        assert!(handle_command(&society, "!", sender, &command, None).await.unwrap().unwrap().contains("already used"));
+        let response = handle_command(&society, "!", sender, "!me", None).await.unwrap().unwrap();
         assert!(response.contains("· Status: member"));
     }
 
@@ -233,7 +246,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            "Usage: `!set_address <address>`"
+            "Usage: `!set_address <address> [signature]`"
         );
         assert!(
             handle_command(

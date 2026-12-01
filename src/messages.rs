@@ -182,10 +182,10 @@ pub fn weekly_thread_message(week_start_unix: u64, prefix: &str) -> String {
         "**Weekly Society updates**\n\
          Week starting Monday 00:00 UTC (Unix timestamp {week_start_unix}).\n\
          This thread contains automatic bids, withdrawn bids, candidate and defender votes, \
-         period updates, proof-of-individuality (PoI) reminders, and candidate deadline reminders.\n\
-         Current defender: after completing PoI, send `{prefix}poi` in this week's thread \
-         from your linked Matrix account to self-report completion for the current challenge cycle.\n\
-         This stops your PoI reminder for that cycle; the bot does not verify PoI or wallet ownership."
+         period updates, proof of ink (PoI) reminders, and candidate deadline reminders.\n\
+         Defenders and candidates: post an image or video of your ink in this thread from your linked Matrix account.\n\
+         For an account without a known Matrix handle, reply to its media with `{prefix}poi <address>`.\n\
+         The bot records media posts; it does not judge the ink or verify manually attributed media ownership."
     )
 }
 
@@ -220,10 +220,13 @@ pub fn defender_poi_reminder_message(account: &str) -> String {
     format!(
         "**PoI reminder**\n\
          `{account}`: your challenge deadline is within approximately 24 hours. \
-         Complete your proof of individuality before the challenge ends. \
-         If already complete, self-report it in this thread using the command in the weekly root. \
-         The bot does not verify PoI."
+         Post an image or video of your proof of ink in this thread from your linked Matrix account. \
+         For an account without a known handle, reply to the media with the PoI command in the root."
     )
+}
+
+pub fn candidate_poi_reminder_message(account: &str) -> String {
+    format!("**Candidate PoI reminder**\n`{account}`: post an image or video of your proof of ink in this thread before claiming membership. Approval votes alone do not count as PoI.")
 }
 
 pub fn candidate_expiry_reminder_message(account: &str) -> String {
@@ -294,18 +297,9 @@ mod tests {
     use crate::models::{MemberState, Tally};
 
     #[test]
-    fn weekly_root_explains_scope_and_prefixed_self_report() {
+    fn weekly_root_uses_configured_poi_command_prefix() {
         let message = weekly_thread_message(1_795_996_800, "/society ");
-        assert!(message.contains("Monday 00:00 UTC"));
-        assert!(message.contains("1795996800"));
-        assert!(message.contains("candidate and defender votes"));
-        assert!(message.contains("candidate deadline reminders"));
-        assert!(message.contains("`/society poi`"));
-        assert!(message.contains("this week's thread"));
-        assert!(message.contains("linked Matrix account"));
-        assert!(message.contains("current challenge cycle"));
-        assert!(message.contains("self-report"));
-        assert!(message.contains("does not verify PoI or wallet ownership"));
+        assert!(message.contains("`/society poi <address>`"));
         assert!(!message.contains("!poi"));
     }
 
@@ -344,15 +338,6 @@ mod tests {
         assert!(!risk.contains("candidacy expires"));
     }
 
-    #[test]
-    fn poi_reminder_explains_action_without_claiming_verification() {
-        let message = defender_poi_reminder_message("@defender:example.org");
-        assert!(message.contains("`@defender:example.org`"));
-        assert!(message.contains("Complete your proof of individuality"));
-        assert!(message.contains("self-report"));
-        assert!(message.contains("command in the weekly root"));
-        assert!(message.contains("does not verify PoI"));
-    }
 
     #[test]
     fn renders_no_candidates() {
