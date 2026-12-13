@@ -1,11 +1,10 @@
 use crate::messages::format_address_with_handle;
 use crate::models::{
-    Bid, Candidate, CandidatePeriod, CandidatePeriodKind, Defender, MemberInfo, MemberState,
-    ReminderCandidate, ReminderSnapshot, SocietyEvent, SocietyEventId, SocietyEventKind, Tally,
-    VoteSummary, WeeklyCandidate, WeeklyDefender, WeeklySnapshot,
+    Bid, CandidacyOutcome, Candidate, Defender, MemberInfo, MemberState, RoundCandidate,
+    RoundDefender, RoundSnapshot, SocietyEvent, SocietyEventId, SocietyEventKind, Tally,
 };
-use crate::ss58::{decode_account_id, encode_account_id, is_valid_address, is_valid_matrix_handle};
-use crate::store::OverrideStore;
+use crate::ss58::{decode_account_id, encode_account_id, is_valid_matrix_handle};
+use crate::store::{LinkOutcome, OverrideStore};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
@@ -41,23 +40,10 @@ pub trait ChainData: Send + Sync {
     async fn relay_block_number(&self) -> Result<u64>;
     async fn next_intake_at(&self) -> Result<Option<u64>>;
     async fn identity_matrix_handle(&self, address: &str) -> Result<Option<String>>;
-    async fn reminder_snapshot(&self) -> Result<ReminderSnapshot> {
-        Err(anyhow!("reminder snapshots are unsupported by this chain"))
-    }
-    async fn weekly_snapshot(&self) -> Result<WeeklySnapshot> {
-        Err(anyhow!("weekly snapshots are unsupported by this chain"))
-    }
-    async fn vote_summary(&self, _event: &SocietyEvent) -> Result<VoteSummary> {
-        Err(anyhow!("historical vote summaries are unsupported by this chain"))
-    }
-    async fn challenge_round_count(&self) -> Result<u64> {
-        Ok(self.reminder_snapshot().await?.cycle)
-    }
-    async fn candidate_period(&self) -> Result<CandidatePeriod> {
-        Ok(CandidatePeriod::from_block(
-            self.relay_block_number().await?,
-        ))
-    }
+    async fn round_count(&self) -> Result<u64>;
+    async fn round_snapshot(&self) -> Result<RoundSnapshot>;
+    /// The tally right after a vote event, read at the event's block.
+    async fn vote_tally(&self, event: &SocietyEvent) -> Result<Tally>;
 }
 
 pub struct Society<C> {
@@ -79,31 +65,23 @@ where
         Arc::clone(&self.store)
     }
 
-    pub async fn reminder_snapshot(&self) -> Result<ReminderSnapshot> {
-        self.chain.reminder_snapshot().await
+    pub async fn round_snapshot(&self) -> Result<RoundSnapshot> {
+        self.chain.round_snapshot().await
     }
 
-    pub async fn weekly_snapshot(&self) -> Result<WeeklySnapshot> {
-        self.chain.weekly_snapshot().await
+    pub async fn round_count(&self) -> Result<u64> {
+        self.chain.round_count().await
     }
 
-    pub async fn vote_summary(&self, event: &SocietyEvent) -> Result<VoteSummary> {
-        self.chain.vote_summary(event).await
+    pub async fn vote_tally(&self, event: &SocietyEvent) -> Result<Tally> {
+        self.chain.vote_tally(event).await
     }
 
-    pub async fn challenge_round_count(&self) -> Result<u64> {
-        self.chain.challenge_round_count().await
-    }
-
-    pub fn set_matrix_handle(&self, address: &str, matrix_handle: &str) -> Result<bool> {
-        if !is_valid_matrix_handle(matrix_handle) || !is_valid_address(address) {
-            return Ok(false);
-        }
+    pub fn link_address(&self, address: &str, matrix_handle: &str) -> Result<LinkOutcome> {
         self.store
             .lock()
             .map_err(|_| anyhow!("override store lock poisoned"))?
-            .set_matrix_handle(address, matrix_handle)?;
-        Ok(true)
+            .link_address(address, matrix_handle)
     }
 
     pub fn unset_matrix_handle(&self, matrix_handle: &str) -> Result<bool> {
@@ -208,12 +186,12 @@ where
         })
     }
 
-    pub async fn get_candidate_period(&self) -> Result<CandidatePeriod> {
-        self.chain.candidate_period().await
-    }
-
     pub async fn get_block_number(&self) -> Result<u64> {
         self.chain.block_number().await
+    }
+
+    pub async fn get_founder(&self) -> Result<Option<String>> {
+        self.chain.founder().await
     }
 
     pub async fn get_intake_countdown(&self) -> Result<(u64, u64)> {
@@ -426,7 +404,22 @@ impl SubxtKusama {
                     continue;
                 }
             };
-            for event in candidate_changes(previous.as_ref(), &snapshot) {
+            let ended = ended_candidacies(previous.as_ref(), &snapshot);
+            let events = match previous.as_ref().filter(|_| !ended.is_empty()) {
+                None => Vec::new(),
+                Some(previous) => match self
+                    .society_calls(previous.block_number + 1, snapshot.block_number)
+                    .await
+                {
+                    Ok(calls) => label_candidacies(&ended, &calls, &snapshot),
+                    Err(err) => {
+                        error!(?err, "reading Society calls failed; retaining baseline and reconnecting");
+                        self.reconnect().await;
+                        continue;
+                    }
+                },
+            };
+            for event in events {
                 loop {
                     match on_event(event.clone()).await {
                         Ok(()) => break,
@@ -439,6 +432,21 @@ impl SubxtKusama {
             }
             previous = Some(snapshot);
         }
+    }
+
+    /// Society calls in blocks `from..=to`, including calls wrapped in proxies or batches.
+    async fn society_calls(&self, from: u64, to: u64) -> Result<Vec<SocietyCall>> {
+        let mut calls = Vec::new();
+        for block_number in from..=to {
+            let at = self.client().await.at_block(block_number).await?;
+            let extrinsics = at.extrinsics().fetch().await?;
+            for extrinsic in extrinsics.iter() {
+                let extrinsic = extrinsic?;
+                let call = value_to_json(extrinsic.decode_call_data_as::<Value>()?)?;
+                collect_society_calls(&call, block_number, &mut calls);
+            }
+        }
+        Ok(calls)
     }
 
     pub async fn watch_society_events<F, Fut>(&self, mut on_event: F) -> !
@@ -468,64 +476,61 @@ impl SubxtKusama {
         Fut: Future<Output = Result<()>>,
     {
         let mut blocks = self.client().await.stream_blocks().await?;
-        let mut previous_cycle = None;
+        let mut previous_counts = None;
         while let Some(block) = blocks.next().await {
             let block = block?;
             let block_number = block.number();
             let block_hash = block.hash().0;
             let at_block = block.at().await?;
-            let cycle = storage_u64(&at_block, "ChallengeRoundCount").await?;
-            let prior_cycle = match previous_cycle {
-                Some(cycle) => cycle,
+            let counts = (
+                storage_u64(&at_block, "RoundCount").await?,
+                storage_u64(&at_block, "ChallengeRoundCount").await?,
+            );
+            let (prior_round, prior_challenge) = match previous_counts {
+                Some(counts) => counts,
                 None if block_number > 0 => {
                     let parent = self.client().await.at_block(block_number - 1).await?;
-                    storage_u64(&parent, "ChallengeRoundCount").await?
+                    (
+                        storage_u64(&parent, "RoundCount").await?,
+                        storage_u64(&parent, "ChallengeRoundCount").await?,
+                    )
                 }
-                None => cycle,
+                None => counts,
             };
-            let events = at_block.events().fetch().await?;
-            // Intake and challenge rotations share a block. Open its thread
-            // before delivering any of that block's other Society updates.
-            for event in events.iter() {
-                let event = event?;
-                if event.pallet_name() == "Society" && event.event_name() == "Challenged" {
-                    let challenged = SocietyEvent::Challenged {
-                        id: SocietyEventId {
-                            block_hash,
-                            event_index: event.index(),
-                            kind: SocietyEventKind::Challenged,
-                        },
-                        cycle,
-                    };
-                    loop {
-                        match on_event(challenged.clone()).await {
-                            Ok(()) => break,
-                            Err(err) => {
-                                error!(?err, "challenge notification failed; retrying retained event");
-                                sleep(RPC_RETRY_DELAY).await;
-                            }
-                        }
-                    }
-                }
-            }
-            if cycle > prior_cycle {
+            // Intake and challenge rotate in the same block. The closed challenge's
+            // result goes to the closing round's thread, then the new thread opens
+            // before any of this block's other Society updates.
+            let mut rotation = Vec::new();
+            if counts.1 > prior_challenge {
                 let parent = self.client().await.at_block(block_number - 1).await?;
-                if let Some(result) = challenge_result_at(&parent, &at_block).await? {
-                    loop {
-                        match on_event(result.clone()).await {
-                            Ok(()) => break,
-                            Err(err) => {
-                                error!(?err, "challenge result failed; retrying retained result");
-                                sleep(RPC_RETRY_DELAY).await;
-                            }
+                rotation.extend(challenge_result_at(&parent, &at_block).await?);
+            }
+            if counts.0 > prior_round {
+                rotation.push(SocietyEvent::RoundStarted {
+                    id: SocietyEventId {
+                        block_hash,
+                        event_index: u32::MAX,
+                        kind: SocietyEventKind::RoundStarted,
+                    },
+                    round: counts.0,
+                });
+            }
+            for event in rotation {
+                loop {
+                    match on_event(event.clone()).await {
+                        Ok(()) => break,
+                        Err(err) => {
+                            error!(?err, "rotation notification failed; retrying retained event");
+                            sleep(RPC_RETRY_DELAY).await;
                         }
                     }
                 }
             }
-            previous_cycle = Some(cycle);
+            previous_counts = Some(counts);
+            let events = at_block.events().fetch().await?;
             for event in events.iter() {
                 let event = event?;
-                if event.pallet_name() != "Society" || event.event_name() == "Challenged" {
+                if event.pallet_name() != "Society" {
                     continue;
                 }
                 let event_name = event.event_name();
@@ -574,35 +579,35 @@ impl SubxtKusama {
 
 #[async_trait]
 impl ChainData for SubxtKusama {
-    async fn challenge_round_count(&self) -> Result<u64> {
+    async fn round_count(&self) -> Result<u64> {
         let at = self.client().await.at_current_block().await?;
-        storage_u64(&at, "ChallengeRoundCount").await
+        storage_u64(&at, "RoundCount").await
     }
 
-    async fn candidate_period(&self) -> Result<CandidatePeriod> {
-        let at = self.client().await.at_current_block().await?;
-        let timing = society_timing(&at).await?;
-        Ok(timing.period())
-    }
-
-    async fn reminder_snapshot(&self) -> Result<ReminderSnapshot> {
+    async fn round_snapshot(&self) -> Result<RoundSnapshot> {
         let at = self.client().await.at_current_block().await?;
         let timing = society_timing(&at).await?;
         let round = storage_u64(&at, "RoundCount").await?;
-        let cycle = storage_u64(&at, "ChallengeRoundCount").await?;
-        let defender = fetch_at(&at, "Society", "Defending")
-            .await?
-            .map(value_to_json)
-            .transpose()?
-            .as_ref()
-            .map(decode_defender)
-            .transpose()?;
+        let account = |entry: &'static str| {
+            let at = &at;
+            async move {
+                fetch_at(at, "Society", entry)
+                    .await?
+                    .map(value_to_json)
+                    .transpose()?
+                    .map(|value| {
+                        decode_account(&value)
+                            .map(|account| encode_account_id(&account, KUSAMA_SS58_PREFIX))
+                            .ok_or_else(|| anyhow!("invalid Society::{entry}"))
+                    })
+                    .transpose()
+            }
+        };
+        let head = account("Head").await?;
+        let candidate_skeptic = account("Skeptic").await?;
         let storage_client = at.storage();
         let mut iter = storage_client
-            .iter(
-                storage::<Vec<Value>, Value>("Society", "Candidates"),
-                Vec::<Value>::new(),
-            )
+            .iter(storage::<Vec<Value>, Value>("Society", "Candidates"), Vec::<Value>::new())
             .await?;
         let mut candidates = Vec::new();
         while let Some(item) = iter.next().await {
@@ -610,112 +615,75 @@ impl ChainData for SubxtKusama {
             let account = account_from_key(pair.key_bytes())
                 .ok_or_else(|| anyhow!("malformed Society::Candidates account key"))?;
             let json = value_to_json(pair.value().decode()?)?;
-            if let Some(deadline_block) = candidate_drop_deadline(&json, round, &timing)? {
-                candidates.push(ReminderCandidate {
-                    address: encode_account_id(&account, KUSAMA_SS58_PREFIX),
-                    deadline_block,
-                });
-            }
-        }
-        Ok(ReminderSnapshot {
-            block_number: timing.now,
-            cycle,
-            period_cycle: round,
-            defender,
-            defender_deadline_block: timing.next_challenge,
-            candidates,
-        })
-    }
-
-    async fn weekly_snapshot(&self) -> Result<WeeklySnapshot> {
-        let at = self.client().await.at_current_block().await?;
-        let timing = society_timing(&at).await?;
-        let round = storage_u64(&at, "RoundCount").await?;
-        let cycle = storage_u64(&at, "ChallengeRoundCount").await?;
-        let skeptic = fetch_at(&at, "Society", "Skeptic").await?
-            .map(value_to_json).transpose()?
-            .map(|value| decode_account(&value).ok_or_else(|| anyhow!("invalid Society::Skeptic")))
-            .transpose()?;
-        let storage_client = at.storage();
-        let mut iter = storage_client.iter(
-            storage::<Vec<Value>, Value>("Society", "Candidates"), Vec::<Value>::new(),
-        ).await?;
-        let mut candidates = Vec::new();
-        while let Some(item) = iter.next().await {
-            let pair = item?;
-            let account = account_from_key(pair.key_bytes())
-                .ok_or_else(|| anyhow!("invalid Society::Candidates key"))?;
-            let json = value_to_json(pair.value().decode()?)?;
-            let candidate_round = required_u64(&json, "round")?;
-            let skeptic_vote = if let Some(skeptic) = skeptic {
-                stored_vote_direction(fetch_keyed_at(&at, "Votes",
-                    vec![Value::from_bytes(account), Value::from_bytes(skeptic)]).await?)?
-            } else {
-                None
-            };
-            candidates.push(WeeklyCandidate {
+            candidates.push(RoundCandidate {
                 address: encode_account_id(&account, KUSAMA_SS58_PREFIX),
-                round: candidate_round,
-                tally: decode_tally(json.get("tally").ok_or_else(|| anyhow!("missing candidacy tally"))?)?,
-                skeptic_vote,
-                skeptic_struck: json.get("skeptic_struck").and_then(JsonValue::as_bool)
-                    .ok_or_else(|| anyhow!("missing candidacy skeptic_struck"))?,
+                round: required_u64(&json, "round")?,
+                bid_plancks: find_u128_by_key(&json, "bid").unwrap_or_default(),
+                tally: decode_tally(
+                    json.get("tally").ok_or_else(|| anyhow!("missing candidacy tally"))?,
+                )?,
+                drop_deadline: candidate_drop_deadline(&json, round, &timing)?,
             });
         }
-        let defender = if let Some(value) = fetch_at(&at, "Society", "Defending").await? {
-            let json = value_to_json(value)?;
-            let fields = defender_fields(&json)?;
-            let account = decode_account(&fields[0]).ok_or_else(|| anyhow!("invalid defender"))?;
-            let skeptic = decode_account(&fields[1]).ok_or_else(|| anyhow!("invalid defender skeptic"))?;
-            Some(WeeklyDefender {
-                address: encode_account_id(&account, KUSAMA_SS58_PREFIX),
-                skeptic: encode_account_id(&skeptic, KUSAMA_SS58_PREFIX),
-                self_voted: fetch_keyed_at(&at, "DefenderVotes", vec![Value::u128(cycle.into()), Value::from_bytes(account)]).await?.is_some(),
-                skeptic_vote: stored_vote_direction(fetch_keyed_at(&at, "DefenderVotes",
-                    vec![Value::u128(cycle.into()), Value::from_bytes(skeptic)]).await?)?,
-                tally: decode_tally(&fields[2])?,
-            })
-        } else {
-            None
+        let defender = match fetch_at(&at, "Society", "Defending").await? {
+            None => None,
+            Some(value) => {
+                let json = value_to_json(value)?;
+                let fields = defender_fields(&json)?;
+                let account = decode_account(&fields[0]).ok_or_else(|| anyhow!("invalid defender"))?;
+                let skeptic =
+                    decode_account(&fields[1]).ok_or_else(|| anyhow!("invalid defender skeptic"))?;
+                // DefenderVotes is keyed by ChallengeRoundCount, not RoundCount.
+                let challenge_round = storage_u64(&at, "ChallengeRoundCount").await?;
+                Some(RoundDefender {
+                    address: encode_account_id(&account, KUSAMA_SS58_PREFIX),
+                    skeptic: encode_account_id(&skeptic, KUSAMA_SS58_PREFIX),
+                    skeptic_voted: fetch_keyed_at(
+                        &at,
+                        "DefenderVotes",
+                        vec![Value::u128(challenge_round.into()), Value::from_bytes(skeptic)],
+                    )
+                    .await?
+                    .is_some(),
+                    tally: decode_tally(&fields[2])?,
+                })
+            }
         };
-        Ok(WeeklySnapshot {
+        Ok(RoundSnapshot {
             block_number: timing.now,
-            cycle,
             round,
-            challenge_period: timing.challenge,
+            next_intake: timing.next_intake,
             next_challenge: timing.next_challenge,
-            voting: timing.period().kind == CandidatePeriodKind::Voting,
-            candidate_skeptic: skeptic.map(|account| encode_account_id(&account, KUSAMA_SS58_PREFIX)),
+            claims_locked: timing.claims_locked(),
+            head,
+            candidate_skeptic,
             candidates,
             defender,
         })
     }
 
-    async fn vote_summary(&self, event: &SocietyEvent) -> Result<VoteSummary> {
+    async fn vote_tally(&self, event: &SocietyEvent) -> Result<Tally> {
         let at = self.client().await.at_block(subxt::utils::H256(event.id().block_hash)).await?;
         match event {
             SocietyEvent::CandidateVote { candidate, .. } => {
                 let account = decode_account_id(candidate).ok_or_else(|| anyhow!("invalid candidate"))?;
-                let mut summary = votes_at(&at, "Votes", Value::from_bytes(account)).await?;
-                if let Some(value) = fetch_keyed_at(&at, "Candidates", vec![Value::from_bytes(account)]).await? {
-                    let json = value_to_json(value)?;
-                    summary.tally = decode_tally(json.get("tally").ok_or_else(|| anyhow!("missing candidacy tally"))?)?;
-                } else {
-                    summary.active = false;
+                match fetch_keyed_at(&at, "Candidates", vec![Value::from_bytes(account)]).await? {
+                    Some(value) => {
+                        let json = value_to_json(value)?;
+                        decode_tally(json.get("tally").ok_or_else(|| anyhow!("missing candidacy tally"))?)
+                    }
+                    // The candidacy ended in the vote's block; its stored votes remain.
+                    None => votes_at(&at, "Votes", Value::from_bytes(account)).await,
                 }
-                Ok(summary)
             }
-            SocietyEvent::DefenderVote { .. } => {
-                let cycle = storage_u64(&at, "ChallengeRoundCount").await?;
-                let mut summary = votes_at(&at, "DefenderVotes", Value::u128(cycle.into())).await?;
-                if let Some(value) = fetch_at(&at, "Society", "Defending").await? {
-                    summary.tally = decode_tally(&defender_fields(&value_to_json(value)?)?[2])?;
-                } else {
-                    summary.active = false;
+            SocietyEvent::DefenderVote { .. } => match fetch_at(&at, "Society", "Defending").await? {
+                Some(value) => decode_tally(&defender_fields(&value_to_json(value)?)?[2]),
+                None => {
+                    let challenge_round = storage_u64(&at, "ChallengeRoundCount").await?;
+                    votes_at(&at, "DefenderVotes", Value::u128(challenge_round.into())).await
                 }
-                Ok(summary)
-            }
-            _ => Err(anyhow!("vote summary requested for a non-vote event")),
+            },
+            _ => Err(anyhow!("vote tally requested for a non-vote event")),
         }
     }
 
@@ -926,41 +894,106 @@ async fn account_keys_at(at: &ChainBlock, entry: &str) -> Result<BTreeSet<[u8; 3
     Ok(accounts)
 }
 
-fn candidate_changes(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EndedCandidacy {
+    account: [u8; 32],
+    inducted: bool,
+}
+
+/// Candidacies present in `previous` but gone from `current`. Startup has no baseline.
+fn ended_candidacies(
     previous: Option<&CandidateSnapshot>,
     current: &CandidateSnapshot,
-) -> Vec<SocietyEvent> {
+) -> Vec<EndedCandidacy> {
     let Some(previous) = previous else {
         return Vec::new();
     };
     previous
         .candidates
         .difference(&current.candidates)
+        .map(|account| EndedCandidacy {
+            account: *account,
+            inducted: current.members.contains(account),
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SocietyCall {
+    block_number: u64,
+    name: String,
+    accounts: Vec<[u8; 32]>,
+}
+
+/// Finds `Society` calls in a decoded runtime call, at any nesting depth.
+/// A pallet variant decodes as `{"name": "Society", "values": [{"name": call, "values": fields}]}`.
+fn collect_society_calls(call: &JsonValue, block_number: u64, out: &mut Vec<SocietyCall>) {
+    match call {
+        JsonValue::Object(map) => {
+            if map.get("name").and_then(JsonValue::as_str) == Some("Society")
+                && let Some(inner) = map.get("values").and_then(|values| values.get(0))
+                && let Some(name) = inner.get("name").and_then(JsonValue::as_str)
+            {
+                out.push(SocietyCall {
+                    block_number,
+                    name: name.to_owned(),
+                    accounts: inner.get("values").map(find_account_ids).unwrap_or_default(),
+                });
+                return;
+            }
+            map.values().for_each(|value| collect_society_calls(value, block_number, out));
+        }
+        JsonValue::Array(items) => items
+            .iter()
+            .for_each(|value| collect_society_calls(value, block_number, out)),
+        _ => {}
+    }
+}
+
+/// Names how each candidacy ended. Calls naming the candidate win; `claim_membership`
+/// and `resign_candidacy` take no account argument, so any such call in range counts.
+fn label_candidacies(
+    ended: &[EndedCandidacy],
+    calls: &[SocietyCall],
+    current: &CandidateSnapshot,
+) -> Vec<SocietyEvent> {
+    let naming = |name: &str, account: &[u8; 32]| {
+        calls
+            .iter()
+            .find(|call| call.name == name && call.accounts.contains(account))
+    };
+    let any = |name: &str| calls.iter().find(|call| call.name == name);
+    ended
+        .iter()
         .enumerate()
-        .map(|(index, account)| {
-            let inducted = current.members.contains(account);
-            let id = SocietyEventId {
-                block_hash: current.block_hash,
-                event_index: index as u32,
-                kind: if inducted {
-                    SocietyEventKind::Inducted
-                } else {
-                    SocietyEventKind::CandidateRemoved
-                },
-            };
-            let address = encode_account_id(account, KUSAMA_SS58_PREFIX);
-            if inducted {
-                SocietyEvent::Inducted {
-                    id,
-                    block_number: current.block_number,
-                    address,
+        .map(|(index, candidacy)| {
+            let account = &candidacy.account;
+            let (outcome, call) = if candidacy.inducted {
+                match naming("bestow_membership", account) {
+                    Some(call) => (CandidacyOutcome::Bestowed, Some(call)),
+                    None => match any("claim_membership") {
+                        Some(call) => (CandidacyOutcome::Claimed, Some(call)),
+                        None => (CandidacyOutcome::Inducted, None),
+                    },
                 }
+            } else if let Some(call) = naming("kick_candidate", account) {
+                (CandidacyOutcome::Kicked, Some(call))
+            } else if let Some(call) = naming("drop_candidate", account) {
+                (CandidacyOutcome::Dropped, Some(call))
+            } else if let Some(call) = any("resign_candidacy") {
+                (CandidacyOutcome::Resigned, Some(call))
             } else {
-                SocietyEvent::CandidateRemoved {
-                    id,
-                    block_number: current.block_number,
-                    address,
-                }
+                (CandidacyOutcome::Removed, None)
+            };
+            SocietyEvent::CandidacyEnded {
+                id: SocietyEventId {
+                    block_hash: current.block_hash,
+                    event_index: index as u32,
+                    kind: SocietyEventKind::CandidacyEnded,
+                },
+                block_number: call.map_or(current.block_number, |call| call.block_number),
+                address: encode_account_id(account, KUSAMA_SS58_PREFIX),
+                outcome,
             }
         })
         .collect()
@@ -991,51 +1024,38 @@ fn decode_tally(json: &JsonValue) -> Result<Tally> {
     })
 }
 
-fn stored_vote_direction(value: Option<Value>) -> Result<Option<bool>> {
-    value.map(|value| {
-        value_to_json(value)?.get("approve").and_then(JsonValue::as_bool)
-            .ok_or_else(|| anyhow!("invalid Society vote direction"))
-    }).transpose()
-}
-
-fn add_stored_vote(summary: &mut VoteSummary, vote: &JsonValue) -> Result<()> {
+fn add_stored_vote(tally: &mut Tally, vote: &JsonValue) -> Result<()> {
     let approve = vote.get("approve").and_then(JsonValue::as_bool)
         .ok_or_else(|| anyhow!("invalid Society vote direction"))?;
     // Use the weight recorded when the vote was cast, not the member's current rank.
     let weight = required_u64(vote, "weight")?;
     if approve {
-        summary.tally.approvals += weight;
+        tally.approvals += weight;
     } else {
-        summary.tally.rejections += weight;
+        tally.rejections += weight;
     }
-    summary.voters += 1;
     Ok(())
 }
 
-async fn votes_at(at: &ChainBlock, entry: &str, first_key: Value) -> Result<VoteSummary> {
+async fn votes_at(at: &ChainBlock, entry: &str, first_key: Value) -> Result<Tally> {
     let storage_client = at.storage();
     let mut votes = storage_client.iter(
         storage::<Vec<Value>, Value>("Society", entry), vec![first_key],
     ).await?;
-    let mut summary = VoteSummary { tally: Tally { approvals: 0, rejections: 0 }, voters: 0, active: true };
+    let mut tally = Tally { approvals: 0, rejections: 0 };
     while let Some(vote) = votes.next().await {
-        add_stored_vote(&mut summary, &value_to_json(vote?.value().decode()?)?)?;
+        add_stored_vote(&mut tally, &value_to_json(vote?.value().decode()?)?)?;
     }
-    Ok(summary)
+    Ok(tally)
 }
 
+/// The defender's final tally, read from the state before the rotation block.
 async fn challenge_result_at(parent: &ChainBlock, at: &ChainBlock) -> Result<Option<SocietyEvent>> {
     let Some(value) = fetch_at(parent, "Society", "Defending").await? else {
         return Ok(None);
     };
     let json = value_to_json(value)?;
-    let fields = defender_fields(&json)?;
-    let defender = decode_defender(&json)?;
-    let account = decode_account(&fields[0]).ok_or_else(|| anyhow!("invalid previous defender"))?;
-    let cycle = storage_u64(parent, "ChallengeRoundCount").await?;
-    let mut summary = votes_at(parent, "DefenderVotes", Value::u128(cycle.into())).await?;
-    summary.tally = decode_tally(&fields[2])?;
-    let suspended = fetch_keyed_at(at, "SuspendedMembers", vec![Value::from_bytes(account)]).await?.is_some();
+    let tally = decode_tally(&defender_fields(&json)?[2])?;
     Ok(Some(SocietyEvent::ChallengeResult {
         id: SocietyEventId {
             block_hash: at.block_hash().0,
@@ -1043,9 +1063,8 @@ async fn challenge_result_at(parent: &ChainBlock, at: &ChainBlock) -> Result<Opt
             kind: SocietyEventKind::ChallengeResult,
         },
         block_number: at.block_number(),
-        defender,
-        summary,
-        suspended,
+        defender: decode_defender(&json)?,
+        tally,
     }))
 }
 
@@ -1071,30 +1090,17 @@ async fn storage_u64(at: &ChainBlock, entry: &str) -> Result<u64> {
 
 struct SocietyTiming {
     now: u64,
-    voting: u64,
     claim: u64,
     rotation: u64,
-    challenge: u64,
     next_intake: u64,
     next_challenge: u64,
 }
 
 impl SocietyTiming {
-    fn period(&self) -> CandidatePeriod {
-        let phase = self.now % self.rotation;
-        if phase < self.voting {
-            CandidatePeriod {
-                kind: CandidatePeriodKind::Voting,
-                voting_blocks_left: self.voting - phase,
-                claim_blocks_left: self.claim,
-            }
-        } else {
-            CandidatePeriod {
-                kind: CandidatePeriodKind::Claim,
-                voting_blocks_left: 0,
-                claim_blocks_left: self.rotation - phase,
-            }
-        }
+    /// Claims unlock for the current round's candidates once only `ClaimPeriod`
+    /// blocks remain before the next intake. Voting stays open throughout.
+    fn claims_locked(&self) -> bool {
+        self.next_intake - self.now > self.claim
     }
 }
 
@@ -1159,10 +1165,8 @@ async fn society_timing(at: &ChainBlock) -> Result<SocietyTiming> {
     }
     Ok(SocietyTiming {
         now,
-        voting,
         claim,
         rotation,
-        challenge,
         next_intake,
         next_challenge,
     })
@@ -1471,7 +1475,7 @@ fn identity_raw_string(value: &JsonValue) -> Option<String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::models::{CandidatePeriodKind, SocietyEventKind};
+    use crate::models::SocietyEventKind;
     use std::collections::{HashMap, HashSet};
 
     #[derive(Default)]
@@ -1490,7 +1494,9 @@ pub mod tests {
         pub relay_block_number: u64,
         pub next_intake_at: Option<u64>,
         pub identities: HashMap<String, String>,
-        pub vote_summary: Option<VoteSummary>,
+        pub round_count: u64,
+        pub round_snapshot: Option<RoundSnapshot>,
+        pub vote_tally: Option<Tally>,
     }
 
     #[async_trait]
@@ -1550,8 +1556,16 @@ pub mod tests {
             Ok(self.next_intake_at)
         }
 
-        async fn vote_summary(&self, _: &SocietyEvent) -> Result<VoteSummary> {
-            self.vote_summary.clone().ok_or_else(|| anyhow!("no test vote summary"))
+        async fn round_count(&self) -> Result<u64> {
+            Ok(self.round_count)
+        }
+
+        async fn round_snapshot(&self) -> Result<RoundSnapshot> {
+            self.round_snapshot.clone().ok_or_else(|| anyhow!("no test round snapshot"))
+        }
+
+        async fn vote_tally(&self, _: &SocietyEvent) -> Result<Tally> {
+            self.vote_tally.clone().ok_or_else(|| anyhow!("no test vote tally"))
         }
 
         async fn identity_matrix_handle(&self, address: &str) -> Result<Option<String>> {
@@ -1559,10 +1573,10 @@ pub mod tests {
         }
     }
 
-    const MEMBER: &str = "FUfBKr2pDxKrxmExGp4hjU6St4BDgffzKcyAqv6pruGnez1";
-    const CANDIDATE: &str = "G75yJUM2TveDikvysHHW5XhkP35gXqDAsgRLYQTh3gVDir9";
+    pub const MEMBER: &str = "FUfBKr2pDxKrxmExGp4hjU6St4BDgffzKcyAqv6pruGnez1";
+    pub const CANDIDATE: &str = "G75yJUM2TveDikvysHHW5XhkP35gXqDAsgRLYQTh3gVDir9";
     const SUSPENDED: &str = "J9c2fcmRhhNaJAxA8yLMkxap7PEWuYc1UaaTqxunfKscjG3";
-    const DEFENDER: &str = "DGE8ATd2NaitqX4jdvZNXFNMmY9Qui6swnfoheCiz7efWGG";
+    pub const DEFENDER: &str = "DGE8ATd2NaitqX4jdvZNXFNMmY9Qui6swnfoheCiz7efWGG";
 
     fn test_store() -> OverrideStore {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -1631,17 +1645,10 @@ pub mod tests {
         chain.defender_skeptic = Some(MEMBER.to_owned());
         let society = Society::new(chain, test_store());
 
-        assert!(
-            society
-                .set_matrix_handle(MEMBER, "@override:matrix.org")
-                .unwrap()
+        assert_eq!(
+            society.link_address(MEMBER, "@override:matrix.org").unwrap(),
+            LinkOutcome::Linked
         );
-        assert!(
-            !society
-                .set_matrix_handle("bad", "@override:matrix.org")
-                .unwrap()
-        );
-        assert!(!society.set_matrix_handle(MEMBER, "bad").unwrap());
 
         assert_eq!(
             society.get_matrix_handle(MEMBER).await.unwrap().as_deref(),
@@ -1671,32 +1678,6 @@ pub mod tests {
         assert_eq!(
             society.get_defending().await.unwrap().skeptic.as_deref(),
             Some(expected.as_str())
-        );
-    }
-
-    #[tokio::test]
-    async fn society_calculates_candidate_period_from_chain_block() {
-        let mut chain = FakeChain {
-            relay_block_number: 72_001,
-            ..Default::default()
-        };
-        let society = Society::new(chain, test_store());
-        let period = society.get_candidate_period().await.unwrap();
-        assert_eq!(period.kind, CandidatePeriodKind::Claim);
-        assert_eq!(period.voting_blocks_left, 0);
-
-        chain = FakeChain {
-            relay_block_number: 100_799,
-            ..Default::default()
-        };
-        let society = Society::new(chain, test_store());
-        assert_eq!(
-            society
-                .get_candidate_period()
-                .await
-                .unwrap()
-                .claim_blocks_left,
-            1
         );
     }
 
@@ -1829,39 +1810,87 @@ pub mod tests {
     }
 
     #[test]
-    fn candidate_diff_distinguishes_claims_and_removals() {
+    fn candidate_diff_separates_inductions_from_removals() {
         let previous = snapshot(&[1, 2, 3, 4], &[9]);
         let current = snapshot(&[3, 5], &[1, 4, 9]);
-        let changes = candidate_changes(Some(&previous), &current);
-        assert_eq!(changes.len(), 3);
-        for (event, account, kind) in [
-            (&changes[0], 1, SocietyEventKind::Inducted),
-            (&changes[1], 2, SocietyEventKind::CandidateRemoved),
-            (&changes[2], 4, SocietyEventKind::Inducted),
-        ] {
-            assert_eq!(event.id().kind, kind);
-            assert_eq!(event.id().block_hash, current.block_hash);
-            match event {
-                SocietyEvent::Inducted { address, block_number, .. }
-                | SocietyEvent::CandidateRemoved { address, block_number, .. } => {
-                    assert_eq!(address, &encode_account_id(&[account; 32], KUSAMA_SS58_PREFIX));
-                    assert_eq!(*block_number, 42);
-                }
-                _ => panic!("unexpected event"),
-            }
-        }
-        assert_ne!(changes[0].id(), changes[2].id());
-        assert_eq!(changes, candidate_changes(Some(&previous), &current));
-        assert!(candidate_changes(Some(&current), &current).is_empty());
+        let ended = |account: u8, inducted| EndedCandidacy { account: [account; 32], inducted };
+        assert_eq!(
+            ended_candidacies(Some(&previous), &current),
+            [ended(1, true), ended(2, false), ended(4, true)]
+        );
+        assert!(ended_candidacies(None, &current).is_empty());
+        assert!(ended_candidacies(Some(&current), &current).is_empty());
+    }
+
+    fn outcomes(ended: &[(u8, bool)], calls: &[(u64, &str, Option<u8>)]) -> Vec<(CandidacyOutcome, u64)> {
+        let ended: Vec<_> = ended
+            .iter()
+            .map(|&(account, inducted)| EndedCandidacy { account: [account; 32], inducted })
+            .collect();
+        let calls: Vec<_> = calls
+            .iter()
+            .map(|&(block_number, name, account)| SocietyCall {
+                block_number,
+                name: name.to_owned(),
+                accounts: account.map(|id| vec![[id; 32]]).unwrap_or_default(),
+            })
+            .collect();
+        label_candidacies(&ended, &calls, &snapshot(&[], &[]))
+            .into_iter()
+            .map(|event| match event {
+                SocietyEvent::CandidacyEnded { outcome, block_number, .. } => (outcome, block_number),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
     }
 
     #[test]
-    fn candidate_diff_ignores_startup_new_candidates_and_existing_members() {
-        let previous = snapshot(&[], &[9]);
-        let current = snapshot(&[1], &[8, 9]);
-        assert!(candidate_changes(None, &current).is_empty());
-        assert!(candidate_changes(Some(&previous), &current).is_empty());
-        assert!(candidate_changes(Some(&current), &current).is_empty());
+    fn candidacy_endings_are_named_by_the_calls_that_caused_them() {
+        use CandidacyOutcome::*;
+        assert_eq!(
+            outcomes(
+                &[(1, true), (2, true), (3, false), (4, false)],
+                &[(40, "bestow_membership", Some(1)), (41, "kick_candidate", Some(3)), (42, "drop_candidate", Some(4))],
+            ),
+            [(Bestowed, 40), (Inducted, 42), (Kicked, 41), (Dropped, 42)]
+        );
+        assert_eq!(
+            outcomes(&[(1, true), (2, false)], &[(39, "claim_membership", None), (40, "resign_candidacy", None)]),
+            [(Claimed, 39), (Resigned, 40)]
+        );
+        // A call naming someone else never labels this candidacy.
+        assert_eq!(
+            outcomes(&[(2, false)], &[(39, "kick_candidate", Some(7)), (39, "vote", Some(2))]),
+            [(Removed, 42)]
+        );
+    }
+
+    #[test]
+    fn society_calls_are_found_inside_wrappers() {
+        use serde_json::json;
+        let account = |id: u8| {
+            let bytes = vec![id; 32];
+            json!([bytes])
+        };
+        // Shape taken from a real Asset Hub decode of proxy(batch_all([...])).
+        let call = json!({"name": "Proxy", "values": [{"name": "proxy", "values": {
+            "real": {"name": "Id", "values": [account(9)]},
+            "call": {"name": "Utility", "values": [{"name": "batch_all", "values": {"calls": [
+                {"name": "Society", "values": [{"name": "kick_candidate", "values": {
+                    "candidate": account(3)}}]},
+                {"name": "Society", "values": [{"name": "claim_membership", "values": []}]},
+                {"name": "System", "values": [{"name": "remark", "values": {"remark": [1, 2]}}]},
+            ]}}]},
+        }}]});
+        let mut calls = Vec::new();
+        collect_society_calls(&call, 7, &mut calls);
+        assert_eq!(
+            calls,
+            [
+                SocietyCall { block_number: 7, name: "kick_candidate".into(), accounts: vec![[3; 32]] },
+                SocietyCall { block_number: 7, name: "claim_membership".into(), accounts: vec![] },
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1929,10 +1958,8 @@ mod reminder_decoder_tests {
     fn timing(now: u64) -> SocietyTiming {
         SocietyTiming {
             now,
-            voting: 5,
             claim: 2,
             rotation: 7,
-            challenge: 11,
             next_intake: next_boundary(now, 7).unwrap(),
             next_challenge: next_boundary(now, 11).unwrap(),
         }
@@ -2067,26 +2094,15 @@ mod reminder_decoder_tests {
     }
 
     #[test]
-    fn runtime_constants_control_period_and_challenge_boundaries() {
-        let vote = timing(4).period();
-        assert_eq!(vote.kind, CandidatePeriodKind::Voting);
-        assert_eq!(vote.voting_blocks_left, 1);
-        let claim = timing(5).period();
-        assert_eq!(claim.kind, CandidatePeriodKind::Claim);
-        assert_eq!(claim.claim_blocks_left, 2);
+    fn claims_unlock_for_the_last_claim_period_of_the_round() {
+        assert!(timing(0).claims_locked());
+        assert!(timing(4).claims_locked());
+        assert!(!timing(5).claims_locked());
+        assert!(!timing(6).claims_locked());
+        assert!(timing(7).claims_locked());
         assert_eq!(next_boundary(11, 11).unwrap(), 22);
         assert!(next_boundary(1, 0).is_err());
         assert!(next_boundary(u64::MAX, 7).is_err());
-    }
-
-    #[tokio::test]
-    async fn unsupported_snapshot_fails_explicitly() {
-        assert!(
-            tests::FakeChain::default()
-                .reminder_snapshot()
-                .await
-                .is_err()
-        );
     }
 }
 
@@ -2125,26 +2141,12 @@ mod weekly_decoder_tests {
     }
 
     #[test]
-    fn stored_squared_weights_are_not_counted_as_voters() {
-        let mut summary = VoteSummary { tally: Tally { approvals: 0, rejections: 0 }, voters: 0, active: true };
+    fn stored_votes_add_their_recorded_weights() {
+        let mut tally = Tally { approvals: 0, rejections: 0 };
         for (approve, weight) in [(true, 1), (false, 4), (true, 9)] {
-            add_stored_vote(&mut summary, &json!({"approve": approve, "weight": weight})).unwrap();
+            add_stored_vote(&mut tally, &json!({"approve": approve, "weight": weight})).unwrap();
         }
-        assert_eq!(summary.tally, Tally { approvals: 10, rejections: 4 });
-        assert_eq!(summary.voters, 3);
-        assert!(summary.tally.clear_approval());
-        assert!(add_stored_vote(&mut summary, &json!({"approve": true})).is_err());
-    }
-
-    #[test]
-    fn stored_skeptic_vote_distinguishes_reject_from_absent() {
-        assert_eq!(stored_vote_direction(None).unwrap(), None);
-        for approve in [true, false] {
-            let value = Value::named_composite([
-                ("approve", Value::bool(approve)), ("weight", Value::u128(4)),
-            ]);
-            assert_eq!(stored_vote_direction(Some(value)).unwrap(), Some(approve));
-        }
-        assert!(stored_vote_direction(Some(Value::bool(true))).is_err());
+        assert_eq!(tally, Tally { approvals: 10, rejections: 4 });
+        assert!(add_stored_vote(&mut tally, &json!({"approve": true})).is_err());
     }
 }

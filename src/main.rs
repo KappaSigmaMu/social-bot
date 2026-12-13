@@ -2,7 +2,7 @@ use anyhow::Result;
 use element_bot::chain::{Society, SubxtKusama};
 use element_bot::config::Config;
 use element_bot::logging;
-use element_bot::matrix::{Dm, MatrixClient};
+use element_bot::matrix::{CommandGate, MatrixClient};
 use element_bot::notifications::Notifications;
 use element_bot::ratelimit::SystemClock;
 use element_bot::store::OverrideStore;
@@ -19,10 +19,6 @@ async fn main() -> Result<()> {
         config.matrix_user_id.clone(),
     )?;
     let room_id = matrix.resolve_room_id(&config.matrix_room).await?;
-    let mut protected_rooms = std::collections::HashSet::new();
-    for room in &config.protected_rooms {
-        protected_rooms.insert(matrix.resolve_room_id(room).await?);
-    }
 
     if config.sample_mode {
         matrix
@@ -88,8 +84,8 @@ async fn main() -> Result<()> {
             .await;
     });
 
-    let dm = Dm::new(config.limits, config.matrix_user_id, room_id.clone(), protected_rooms, Arc::new(SystemClock));
+    let gate = CommandGate::new(config.limits, room_id.clone(), Arc::new(SystemClock));
     matrix
-        .run(&room_id, &config.prefix, society, notifications, dm)
+        .run(&room_id, &config.prefix, society, std::path::Path::new(&config.poi_dir), gate)
         .await
 }

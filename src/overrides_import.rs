@@ -324,7 +324,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(store.list_overrides().unwrap(), vec![(other.to_owned(), USER.to_owned())]);
-        assert_eq!(store.address_for_matrix_handle(USER).unwrap(), None);
     }
 
     #[test]
@@ -389,7 +388,6 @@ mod tests {
 
         assert_eq!(stats.me_responses, 1);
         assert_eq!(store.list_overrides().unwrap(), vec![(MEMBER.to_owned(), USER.to_owned())]);
-        assert_eq!(store.address_for_matrix_handle(USER).unwrap(), None);
     }
 
     #[test]
@@ -417,7 +415,6 @@ mod tests {
         assert_eq!(stats.me_commands, 1);
         assert_eq!(stats.me_responses, 1);
         assert_eq!(store.list_overrides().unwrap(), vec![(MEMBER.to_owned(), USER.to_owned())]);
-        assert_eq!(store.address_for_matrix_handle(USER).unwrap(), None);
     }
 
     #[test]
@@ -449,7 +446,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(store.list_overrides().unwrap(), vec![(other.to_owned(), USER.to_owned())]);
-        assert_eq!(store.address_for_matrix_handle(USER).unwrap(), None);
     }
 
     #[test]

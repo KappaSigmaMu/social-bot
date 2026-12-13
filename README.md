@@ -8,99 +8,68 @@ Commands use `!` by default; set `PREFIX` to change it.
 
 | Purpose | Commands |
 | --- | --- |
-| Status | `!ping`, `!head`, `!period`, `!countdown` |
-| Society accounts | `!defender`, `!candidates [address]`, `!info <address>` |
+| Status | `!ping`, `!head`, `!countdown` |
+| Society accounts | `!defender`, `!candidates`, `!info <address>` |
 | Skeptics | `!skeptics`, `!skeptic` |
-| Matrix address links | `!set_address <address> [signature]`, `!unset_address`, `!me` |
-| Proof of ink | Image/video in the current thread; `!poi <address>` replies attribute unlinked accounts |
+| Matrix address links | `!set_address <address>`, `!unset_address`, `!me` |
+| Proof of ink (moderators) | ✅ reaction on a member's media; `!poi <address>` in reply to media |
 
-### Automatic updates stay in one challenge-round thread
+The bot works only in the Society room (`MATRIX_ROOM`). It ignores direct messages and invites to other rooms.
+Failed commands reply with a generic error; details go to the log.
 
-At startup, the bot creates or reuses the current finalized `ChallengeRoundCount` root.
-Each finalized `Society::Challenged` opens the next root before other same-block updates, including the previous challenge's result.
-Calendar weeks never select threads. The root is the only top-level automatic post.
-Bid, vouch, unbid, unvouch, automatic bid removal, votes, challenge results, and period changes appear as thread replies.
-Bid and vote updates do not ping participants.
-Vote posts include finalized end-of-block weighted totals, distinct voter counts, and approval status.
-Each vote weighs `(rank + 1)²`; weighted totals are not a voter quorum.
-Command replies also stay in their originating thread.
+### One thread per round
 
-Only finalized blocks produce event announcements; unfinalized forks produce none.
-Every 60 seconds, the bot compares candidate and member storage at one finalized block.
-Disappearing candidates who become members produce induction replies; other disappearing candidates produce “removed without membership” replies.
-Removal alone cannot distinguish resignation, kicking, or dropping a rejected candidacy.
-The first poll establishes a baseline without announcing historical changes. Changes during downtime or entirely between polls can be missed.
+Each round (`RoundCount`, shown as **ROUND n**) gets one thread. Its root lists the candidates with their tallies,
+the Head, the candidate skeptic, the defender with its tally, the defender skeptic, and the block where the round ends.
+The bot edits the root in place whenever that content changes, so it always shows current tallies.
+`ChallengeRoundCount` is only used to read defender votes; it never appears in messages.
 
-Matrix handles come from Kusama People identities, preferring `matrix` and falling back to the legacy `riot` field.
-Sub-accounts without their own identity use the parent's identity through `Identity.SuperOf`.
-Local address overrides still take precedence.
+The bot opens the next thread when `RoundCount` changes. In that block, the previous defender's challenge result
+goes to the closing thread first; every later update goes to the new one.
+Bids, vouches, withdrawals, automatic bid removals, candidate and defender votes (with the current tally),
+challenge results, and candidacy endings appear as replies in the thread.
+Voting never closes; once the round's claim lock lifts, one update lists every candidate who can claim and pings them.
 
-Every 60 seconds, the bot checks chain-derived deadlines for defender PoI and rejected-candidate removal eligibility.
-It sends at most one reminder when a deadline falls within approximately 24 hours, never after that deadline.
-Candidate reminders require at least one rejection vote and at least twice as many rejections as approvals.
-They warn before `RoundCount > candidacy.round + 1` permits `drop_candidate`; removal is not automatic.
-Already-droppable candidacies receive no reminder.
-Approved candidacies do not expire, but still receive PoI reminders until they post media.
-Linked accounts receive Matrix mentions and `matrix.to` links; unlinked accounts see their address and a `!set_address` hint.
-PoI records are scoped to the room, thread, challenge round, and account.
+Every 60 seconds, the bot compares candidate and member storage. When a candidacy ends, it reads the
+Society calls in the blocks since the previous check (including calls inside proxies and batches) to label it:
+claimed membership, membership bestowed by the Founder, resigned, kicked, or dropped after rejection.
+The person is pinged. The first check sets a baseline without announcing history.
 
-Approved candidates receive a claim-open reminder after voting ends.
-There is no claim deadline; unclaimed approvals receive another reminder in the next challenge round.
-On day 4, candidate skeptics receive reminders for missing votes or votes against a clear outcome.
-On day 6, defenders without a self-vote and defender skeptics at risk of a strike receive reminders.
-A day is `ChallengePeriod / 7` blocks after rotation, not elapsed wall-clock time.
-Sent markers persist across restarts; vote reminders stop when voting closes or the challenge rotates.
+Matrix handles come from address links first, then Kusama People identities (`matrix`, falling back to `riot`;
+sub-accounts use the parent identity). Accounts without a handle show a `!set_address` hint.
 
-### Link your address with a signature
+### Reminders
 
-Send `!set_address <address>` to request a one-use challenge bound to your Matrix ID and Kusama address.
-Sign the exact message with your sr25519 account, then send `!set_address <address> <signature>`.
-The challenge expires after 10 minutes. Requesting another challenge invalidates the previous one.
-The response includes hex data for polkadot.js `signRaw` with type `bytes`; wallet `<Bytes>` wrapping is supported.
-Never send a seed phrase or private key.
+Reminders go to the round thread, ping the person, and are sent once, about 72 hours before the deadline:
 
-Unsigned historical overrides still receive mentions, with a reminder to re-verify using signed `!set_address`.
-They cannot authorize PoI or `!me`. On-chain Matrix identities still work without a local override.
+- The defender, to post a photo or video of their proof of ink.
+- The defender skeptic, if they haven't voted on the defender: not voting, or voting against the majority,
+  earns a strike and makes them the next defender.
+- A clearly rejected candidate, before anyone can `drop_candidate` it (`RoundCount > candidacy.round + 1`).
+
+### Link your address
+
+`!set_address <address>` links a Kusama address to your Matrix ID, replacing your previous link.
+An address linked to someone else is refused (ping a moderator if that's a mix-up), and the Founder address is reserved.
 
 ### Record proof of ink
 
-Defenders and candidates post an image or video in the current challenge-round thread from their linked Matrix ID.
-The bot records the media and stops PoI reminders for that account in that thread and challenge round.
-Approved candidates also need media, even with a 1–0 tally.
-
-For accounts without a known Matrix handle, anyone can reply to their media with `!poi <address>`.
-For known accounts, the media sender must match the resolved Matrix ID.
-Manual attribution does not verify wallet ownership. The bot records posts; it does not judge the ink.
-Plain `!poi`, edits, redacted messages, files, and posts outside the current thread do not count.
-
-### Talk to the bot in a direct message
-
-Invite the bot to a direct chat; it joins and answers the status, account, skeptic, and address-link commands there.
-DMs suit the `!set_address` signature flow. Proof of ink stays in the Society room thread; in a DM, `!poi` and media get a pointer there.
-The bot declines invites to public rooms. It leaves tracked DMs when they grow beyond two members or the other person leaves.
-Existing rooms are adopted only when marked direct by membership or `m.direct` account data, with at most two members.
-The configured Society room and `PROTECTED_ROOMS` are never handled as DMs or automatically left.
-Accepted DMs remain available after restarting the bot.
-It ignores its own messages, non-text events, plain chat, and commands longer than `DM_MAX_MESSAGE_LEN`.
-
-The bot has no end-to-end encryption, and Element encrypts new DMs by default.
-In an encrypted room it posts one plaintext notice: it can't read the messages there.
-To use DMs, create a room with encryption off (Element: **+** → **New room**, switch off encryption) and invite the bot.
-Encryption cannot be turned off in an existing room.
+Members post photos or videos of their ink in the Society room. A moderator (power level 50 or more) approves one
+by reacting ✅; the bot records it for the poster's linked address. For a poster without a link, a moderator replies
+to the media with `!poi <address>`. The bot saves the media as `<address>.<ext>` in `POI_DIR` for the gallery.
+Non-moderators' reactions and `!poi` commands are ignored.
 
 ### Rate limits
 
-Commands and PoI media in the Society room and in DMs pass three token buckets: per room, per sender, and global.
+Commands in the Society room pass three token buckets: per room, per sender, and global.
 All three must hold a token. Over-limit commands are dropped. Each sender gets at most one "slow down" reply per notice window.
-Invites pass a per-inviter bucket and a global bucket. Invites over the limit, or beyond `DM_MAX_ROOMS` joined DM rooms, are declined.
 Limiter state is in memory and resets on restart. Idle entries are pruned.
 
 ### Keep the database across restarts
 
-`DB_PATH` stores signed links, pending challenges, historical overrides, thread roots, notification deduplication, and PoI media records.
-Keep this SQLite database across restarts to reuse roots and retain reminder and confirmation state.
+`DB_PATH` stores address links, round thread roots and their last header, notification deduplication, and PoI records.
+Keep this SQLite database across restarts to reuse roots and avoid repeating reminders.
 Stable Matrix transaction IDs also prevent duplicate sends when a request is retried.
-Legacy `weekly_threads` rows remain readable but never select a posting destination.
 
 ## Configuration
 
@@ -131,20 +100,17 @@ Optional:
 
 - `MATRIX_HOMESERVER`: defaults to `https://matrix.org`.
 - `MATRIX_USER_ID`: defaults to `@societybot:matrix.org`, but you should set this explicitly to the bot account that owns `MATRIX_TOKEN`.
-- `PROTECTED_ROOMS`: comma-separated room IDs or aliases excluded from DM handling, in addition to `MATRIX_ROOM`. Set this to other community rooms joined by the bot, such as the Cyborg Lounge, when testing elsewhere.
 - `RPC_URL`: Society RPC, defaults to `wss://asset-hub-kusama-rpc.n.dwellir.com`.
 - `PEOPLE_RPC_URL`: identity RPC, defaults to `wss://people-kusama-rpc.n.dwellir.com`. Independent of `--dev` and `--rpc-url`.
 - `DB_PATH`: defaults to `./society_overrides.db`.
+- `POI_DIR`: where approved proof-of-ink media is saved; defaults to `./poi`.
 - `PREFIX`: defaults to `!`.
 - `RUST_LOG`: tracing filter, for example `info` or `element_bot=debug`.
 - `RATE_LIMIT_ROOM_BURST` / `RATE_LIMIT_ROOM_REFILL_SECS`: commands per room; defaults to 10, plus one every 3 seconds.
-- `RATE_LIMIT_SENDER_BURST` / `RATE_LIMIT_SENDER_REFILL_SECS`: commands per Matrix user across all rooms; defaults to 5, plus one every 6 seconds.
-- `RATE_LIMIT_GLOBAL_BURST` / `RATE_LIMIT_GLOBAL_REFILL_SECS`: commands across everything; defaults to 30, plus one per second.
-- `RATE_LIMIT_INVITE_SENDER_BURST` / `RATE_LIMIT_INVITE_SENDER_REFILL_SECS`: invites per inviter; defaults to 2, plus one every 20 minutes.
-- `RATE_LIMIT_INVITE_GLOBAL_BURST` / `RATE_LIMIT_INVITE_GLOBAL_REFILL_SECS`: invites overall; defaults to 10, plus one every 3 minutes.
+- `RATE_LIMIT_SENDER_BURST` / `RATE_LIMIT_SENDER_REFILL_SECS`: commands per Matrix user; defaults to 5, plus one every 6 seconds.
+- `RATE_LIMIT_GLOBAL_BURST` / `RATE_LIMIT_GLOBAL_REFILL_SECS`: commands overall; defaults to 30, plus one per second.
 - `RATE_LIMIT_NOTICE_WINDOW_SECS`: minimum gap between "slow down" replies to one sender; defaults to 60.
-- `DM_MAX_ROOMS`: maximum joined DM rooms; defaults to 500.
-- `DM_MAX_MESSAGE_LEN`: longest command accepted, in bytes; defaults to 1000.
+- `MAX_COMMAND_LEN`: longest command accepted, in bytes; defaults to 1000.
 
 ## Production deployment
 
@@ -191,7 +157,6 @@ Suggested manual checks from another Matrix account in the test room:
 
 - `!ping`
 - `!head`
-- `!period`
 - `!defender`
 - `!skeptics`
 - `!candidates`
@@ -237,7 +202,7 @@ Reports are written to:
 
 ## Docker E2E
 
-The Docker e2e harness starts Chopsticks, a mock Matrix homeserver, the bot, and an assertion runner. It exercises Matrix commands, live Kusama reads, and unsigned address-link rejection:
+The Docker e2e harness starts Chopsticks, a mock Matrix homeserver, the bot, and an assertion runner. It exercises Matrix commands, live Kusama reads, address linking, and round threads:
 
 ```sh
 docker compose -f tests/e2e/docker-compose.yml up --build -d bot

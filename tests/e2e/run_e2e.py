@@ -30,15 +30,15 @@ def relay_number():
     return int.from_bytes(bytes.fromhex(rpc("state_getStorage", [key])[2:]), "little")
 
 
-def rotate(cycle):
+def rotate(round_number):
     relay = (relay_number() // 100_800 + 1) * 100_800
     members = [
         "5HGjWAeFDfFCWPsjFQdVV2Msvz2XtMktvgocEZcCj68kUMaw",
         "5CiPPseXPECbkjWCa6MnjNokrgYjMqmKndv2rSnekmSK2DjL",
         "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy",
     ]
-    # Society only emits Challenged with at least three members. Keep indexes
-    # and the previous defender consistent so ChallengeRoundCount increments.
+    # rotate_intake bumps RoundCount, which opens the next thread. Three members
+    # and a previous defender also close the challenge, as on Kusama.
     rpc("dev_setStorage", [{
         "Society": {
             "Members": [[[member], {"rank": index, "strikes": 0, "index": index}]
@@ -48,7 +48,8 @@ def rotate(cycle):
             "Founder": members[0],
             "Head": members[0],
             "Defending": [members[1], members[2], {"approvals": 1, "rejections": 0}],
-            "ChallengeRoundCount": cycle - 1,
+            "RoundCount": round_number - 1,
+            "ChallengeRoundCount": round_number - 2,
             "NextChallengeAt": relay,
             "NextIntakeAt": relay,
         }
@@ -56,8 +57,8 @@ def rotate(cycle):
     rpc("dev_newBlock", [{"relayParentNumber": relay}])
     rpc("dev_newBlock", [{}])
     return wait_for_new_response(
-        0, lambda body: f"Society challenge rotation {cycle}" in body,
-        f"Challenged round {cycle} root",
+        0, lambda body: body.startswith(f"ROUND {round_number}\n"),
+        f"ROUND {round_number} root",
     )
 
 
@@ -190,41 +191,52 @@ def contains_all(*fragments):
     return lambda body: all(fragment in body for fragment in fragments)
 
 
+def is_edit(message):
+    return message["content"].get("m.relates_to", {}).get("rel_type") == "m.replace"
+
+
 def assert_automatic_threads(expected_roots):
     current = messages()
     roots = [message for message in current if "m.relates_to" not in message["content"]]
     assert [message["event_id"] for message in roots] == [
         root["event_id"] for root in expected_roots
     ], roots
+    root_ids = {root["event_id"] for root in roots}
     active_root = None
     for message in current:
         if "m.relates_to" not in message["content"]:
             active_root = message["event_id"]
             continue
         relation = message["content"]["m.relates_to"]
+        if is_edit(message):
+            # Header edits only ever replace a round root, without pinging anyone.
+            assert relation.get("event_id") in root_ids, message
+            assert message["content"]["m.new_content"]["m.mentions"] == {}, message
+            continue
         reply_to = relation.get("m.in_reply_to", {}).get("event_id")
         assert relation.get("rel_type") == "m.thread", message
         assert relation.get("event_id") == active_root, message
         if reply_to not in COMMAND_EVENT_IDS:
             assert reply_to == active_root, message
             assert relation.get("is_falling_back") is True, message
-    print("[ok] one root per Challenged; all updates stay in their rotation's thread", flush=True)
+    print("[ok] one root per round; all updates stay in their round's thread", flush=True)
 
 
 def main():
     request("GET", "/_test/health")
     wait_for_bot_initial_sync()
-    startup = wait_for_new_response(
-        0, contains_all("Society challenge rotation 6"), "startup challenge root"
-    )
+    startup = wait_for_new_response(0, lambda body: body.startswith("ROUND "), "startup round root")
+    startup_round = int(startup["body"].split("\n", 1)[0].removeprefix("ROUND "))
+    assert "Updates for this round will be added to this thread." in startup["body"], startup
     restart_bot()
     assert_command("ping after startup restart", "!ping", lambda body: body.startswith("Pong!"), startup["event_id"])
     assert_automatic_threads([startup])
-    root = rotate(7)
+    root = rotate(startup_round + 1)
     assert "m.relates_to" not in root["content"], root
     assert root["event_id"], root
     assert_no_response("non-command Matrix message", "hello bot")
-    assert_command("PoI needs media", "!poi", contains_all("reply to that media", "!poi <address>"), root["event_id"])
+    assert_no_response("non-moderator !poi", "!poi")
+    assert_no_response("removed !period", "!period")
     assert_command(
         "ping inside challenge thread",
         "!ping",
@@ -244,11 +256,6 @@ def main():
             lambda body: body.startswith("Head: ") and body != "Head: none",
         ),
         (
-            "period summary through Chopsticks",
-            "!period",
-            contains_all("Voting", "Challenge"),
-        ),
-        (
             "defender query through Chopsticks",
             "!defender",
             lambda body: body.startswith("Defender:"),
@@ -264,14 +271,9 @@ def main():
             lambda body: body.startswith("Candidates"),
         ),
         (
-            "candidate miss through Chopsticks",
-            f"!candidates {KNOWN_KUSAMA_ADDRESS}",
-            contains_all("No candidate matching", KNOWN_KUSAMA_ADDRESS),
-        ),
-        (
-            "intake countdown through Chopsticks",
+            "round countdown through Chopsticks",
             "!countdown",
-            lambda body: body.startswith("Next intake in") and "at block" in body,
+            lambda body: body.startswith(f"ROUND {startup_round + 1} ends") and "at block" in body,
         ),
         (
             "member info through Chopsticks",
@@ -279,42 +281,36 @@ def main():
             contains_all("Member", "· Address:"),
         ),
         (
-            "address ownership challenge",
+            "link address without a signature",
             f"!set_address {KNOWN_KUSAMA_ADDRESS}",
-            contains_all("Sign this exact UTF-8 message", "Nonce:", KNOWN_KUSAMA_ADDRESS),
+            contains_all("Linked", KNOWN_KUSAMA_ADDRESS, TEST_USER),
         ),
         (
-            "unsigned challenge does not link address",
+            "linked address shows in !me",
             "!me",
-            contains_all("No address linked yet"),
+            contains_all("Member", "· Address:"),
         ),
         (
-            "cancel address challenge",
+            "remove address link",
             "!unset_address",
-            contains_all("No address link to remove"),
+            contains_all("Removed address link"),
         ),
     ]
 
     for label, command, predicate in cases:
         assert_command(label, command, predicate, thread_root=root["event_id"])
-    wait_for_new_response(0, contains_all("New voting period started"), "threaded voting digest")
     assert_automatic_threads([startup, root])
-    claim_at = relay_number() // 100_800 * 100_800 + 72_000
-    rpc("dev_newBlock", [{"relayParentNumber": claim_at}])
-    claim = wait_for_new_response(0, contains_all("New claim period started"), "threaded claim digest")
-    assert "New voting period started" not in claim["body"], claim
 
     restart_bot()
     assert_command("ping after restart", "!ping", lambda body: body.startswith("Pong!"), root["event_id"])
     rpc("dev_newBlock", [{}])
     assert_automatic_threads([startup, root])
-    rotation_offset = len(messages())
 
-    second = rotate(8)
+    second = rotate(startup_round + 2)
     assert second["event_id"] != root["event_id"]
-    assert_command("new rotation period summary", "!period", contains_all("Voting", "Challenge"), second["event_id"])
-    wait_for_new_response(
-        rotation_offset, contains_all("New voting period started"), "second rotation digest"
+    assert_command(
+        "countdown in the new round", "!countdown",
+        lambda body: body.startswith(f"ROUND {startup_round + 2} ends"), second["event_id"],
     )
     assert_automatic_threads([startup, root, second])
 
