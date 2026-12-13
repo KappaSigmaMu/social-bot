@@ -80,6 +80,54 @@ pub struct Tally {
     pub rejections: u64,
 }
 
+impl Tally {
+    pub fn clear_approval(&self) -> bool {
+        u128::from(self.approvals) >= (2 * u128::from(self.rejections)).max(1)
+    }
+
+    pub fn clear_rejection(&self) -> bool {
+        u128::from(self.rejections) >= (2 * u128::from(self.approvals)).max(1)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoteSummary {
+    pub tally: Tally,
+    pub voters: u64,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeeklyCandidate {
+    pub address: String,
+    pub round: u64,
+    pub tally: Tally,
+    pub skeptic_vote: Option<bool>,
+    pub skeptic_struck: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeeklyDefender {
+    pub address: String,
+    pub skeptic: String,
+    pub self_voted: bool,
+    pub skeptic_vote: Option<bool>,
+    pub tally: Tally,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeeklySnapshot {
+    pub block_number: u64,
+    pub cycle: u64,
+    pub round: u64,
+    pub challenge_period: u64,
+    pub next_challenge: u64,
+    pub voting: bool,
+    pub candidate_skeptic: Option<String>,
+    pub candidates: Vec<WeeklyCandidate>,
+    pub defender: Option<WeeklyDefender>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub address_or_handle: String,
@@ -97,6 +145,15 @@ pub struct Bid {
 pub enum SocietyEventKind {
     Bid,
     Unbid,
+    Vouch,
+    Unvouch,
+    AutoUnbid,
+    ChallengeResult,
+    CandidateVote,
+    DefenderVote,
+    Inducted,
+    CandidateRemoved,
+    Challenged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -119,40 +176,97 @@ pub enum SocietyEvent {
         block_number: u64,
         address: String,
     },
+    Vouch {
+        id: SocietyEventId,
+        block_number: u64,
+        address: String,
+        voucher: String,
+        bid_plancks: u128,
+    },
+    Unvouch {
+        id: SocietyEventId,
+        block_number: u64,
+        address: String,
+    },
+    AutoUnbid {
+        id: SocietyEventId,
+        block_number: u64,
+        address: String,
+    },
+    ChallengeResult {
+        id: SocietyEventId,
+        block_number: u64,
+        defender: String,
+        summary: VoteSummary,
+        suspended: bool,
+    },
+    CandidateVote {
+        id: SocietyEventId,
+        block_number: u64,
+        voter: String,
+        candidate: String,
+        approve: bool,
+    },
+    DefenderVote {
+        id: SocietyEventId,
+        block_number: u64,
+        voter: String,
+        defender: Option<String>,
+        approve: bool,
+    },
+    Inducted {
+        id: SocietyEventId,
+        block_number: u64,
+        address: String,
+    },
+    CandidateRemoved {
+        id: SocietyEventId,
+        block_number: u64,
+        address: String,
+    },
+    Challenged {
+        id: SocietyEventId,
+        cycle: u64,
+    },
 }
 
 impl SocietyEvent {
     pub fn id(&self) -> &SocietyEventId {
         match self {
-            Self::Bid { id, .. } | Self::Unbid { id, .. } => id,
+            Self::Bid { id, .. }
+            | Self::Unbid { id, .. }
+            | Self::Vouch { id, .. }
+            | Self::Unvouch { id, .. }
+            | Self::AutoUnbid { id, .. }
+            | Self::ChallengeResult { id, .. }
+            | Self::CandidateVote { id, .. }
+            | Self::DefenderVote { id, .. }
+            | Self::Inducted { id, .. }
+            | Self::CandidateRemoved { id, .. }
+            | Self::Challenged { id, .. } => id,
         }
     }
 }
 
-pub struct SeenSocietyEvents {
-    seen: std::sync::Mutex<std::collections::HashSet<SocietyEventId>>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReminderCandidate {
+    pub address: String,
+    /// First block when a clearly rejected application can be publicly dropped.
+    pub deadline_block: u64,
 }
 
-impl SeenSocietyEvents {
-    pub fn new() -> Self {
-        Self {
-            seen: std::sync::Mutex::new(std::collections::HashSet::new()),
-        }
-    }
-
-    /// Returns `true` when this event has not been announced yet.
-    pub fn mark_seen(&self, id: &SocietyEventId) -> bool {
-        self.seen
-            .lock()
-            .expect("seen society events lock poisoned")
-            .insert(id.clone())
-    }
-}
-
-impl Default for SeenSocietyEvents {
-    fn default() -> Self {
-        Self::new()
-    }
+/// All block numbers use six-second Kusama relay blocks: System on the relay
+/// runtime, RelaychainDataProvider on Asset Hub. No on-chain PoI is inferred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReminderSnapshot {
+    pub block_number: u64,
+    /// Society ChallengeRoundCount, independent of the calendar week.
+    pub cycle: u64,
+    /// Society RoundCount, independent of the challenge round.
+    pub period_cycle: u64,
+    pub defender: Option<String>,
+    pub defender_deadline_block: u64,
+    pub candidates: Vec<ReminderCandidate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

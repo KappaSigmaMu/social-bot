@@ -59,7 +59,7 @@ pub fn replay_override_history(
             if is_valid_address(&address) && is_valid_matrix_handle(&matrix_handle) {
                 stats.me_responses += 1;
                 store.unset_by_matrix_handle(&matrix_handle)?;
-                store.set_matrix_handle(&address, &matrix_handle)?;
+                store.set_imported_matrix_handle(&address, &matrix_handle)?;
             } else {
                 stats.invalid_commands += 1;
             }
@@ -76,7 +76,7 @@ pub fn replay_override_history(
             if is_valid_address(&address) && is_valid_matrix_handle(&requester) {
                 stats.me_responses += 1;
                 store.unset_by_matrix_handle(&requester)?;
-                store.set_matrix_handle(&address, &requester)?;
+                store.set_imported_matrix_handle(&address, &requester)?;
             } else {
                 stats.invalid_commands += 1;
             }
@@ -120,7 +120,7 @@ pub fn replay_override_history(
                     continue;
                 }
                 store.unset_by_matrix_handle(&message.sender)?;
-                store.set_matrix_handle(address, &message.sender)?;
+                store.set_imported_matrix_handle(address, &message.sender)?;
             }
             "unset_address" => {
                 stats.unset_commands += 1;
@@ -323,10 +323,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            store.address_for_matrix_handle(USER).unwrap().as_deref(),
-            Some(other)
-        );
+        assert_eq!(store.list_overrides().unwrap(), vec![(other.to_owned(), USER.to_owned())]);
+        assert_eq!(store.address_for_matrix_handle(USER).unwrap(), None);
     }
 
     #[test]
@@ -390,10 +388,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(stats.me_responses, 1);
-        assert_eq!(
-            store.address_for_matrix_handle(USER).unwrap().as_deref(),
-            Some(MEMBER)
-        );
+        assert_eq!(store.list_overrides().unwrap(), vec![(MEMBER.to_owned(), USER.to_owned())]);
+        assert_eq!(store.address_for_matrix_handle(USER).unwrap(), None);
     }
 
     #[test]
@@ -420,10 +416,8 @@ mod tests {
 
         assert_eq!(stats.me_commands, 1);
         assert_eq!(stats.me_responses, 1);
-        assert_eq!(
-            store.address_for_matrix_handle(USER).unwrap().as_deref(),
-            Some(MEMBER)
-        );
+        assert_eq!(store.list_overrides().unwrap(), vec![(MEMBER.to_owned(), USER.to_owned())]);
+        assert_eq!(store.address_for_matrix_handle(USER).unwrap(), None);
     }
 
     #[test]
@@ -454,10 +448,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            store.address_for_matrix_handle(USER).unwrap().as_deref(),
-            Some(other)
-        );
+        assert_eq!(store.list_overrides().unwrap(), vec![(other.to_owned(), USER.to_owned())]);
+        assert_eq!(store.address_for_matrix_handle(USER).unwrap(), None);
     }
 
     #[test]

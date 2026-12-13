@@ -4,13 +4,16 @@ use std::env;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub matrix_room: String,
+    pub protected_rooms: Vec<String>,
     pub matrix_token: String,
     pub matrix_homeserver: String,
     pub matrix_user_id: String,
     pub rpc_url: String,
+    pub people_rpc_url: String,
     pub db_path: String,
     pub prefix: String,
     pub sample_mode: bool,
+    pub limits: crate::ratelimit::Limits,
 }
 
 impl Config {
@@ -49,6 +52,13 @@ impl Config {
 
         Ok(Self {
             matrix_room: required("MATRIX_ROOM")?,
+            protected_rooms: env::var("PROTECTED_ROOMS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|room| !room.is_empty())
+                .map(str::to_owned)
+                .collect(),
             matrix_token: required("MATRIX_TOKEN")?,
             matrix_homeserver: env::var("MATRIX_HOMESERVER")
                 .unwrap_or_else(|_| "https://matrix.org".to_owned()),
@@ -59,12 +69,15 @@ impl Config {
                     Self::DEV_RPC_URL.to_owned()
                 } else {
                     env::var("RPC_URL")
-                        .unwrap_or_else(|_| "wss://kusama-rpc.polkadot.io/".to_owned())
+                        .unwrap_or_else(|_| "wss://asset-hub-kusama-rpc.n.dwellir.com".to_owned())
                 }
             }),
+            people_rpc_url: env::var("PEOPLE_RPC_URL")
+                .unwrap_or_else(|_| "wss://people-kusama-rpc.n.dwellir.com".to_owned()),
             db_path: env::var("DB_PATH").unwrap_or_else(|_| "./society_overrides.db".to_owned()),
             prefix: env::var("PREFIX").unwrap_or_else(|_| "!".to_owned()),
             sample_mode,
+            limits: crate::ratelimit::Limits::from_env()?,
         })
     }
 }
@@ -107,7 +120,6 @@ mod tests {
         assert_eq!(config.matrix_token, "token");
         assert_eq!(config.matrix_homeserver, "https://matrix.org");
         assert_eq!(config.matrix_user_id, "@societybot:matrix.org");
-        assert_eq!(config.rpc_url, "wss://kusama-rpc.polkadot.io/");
         assert_eq!(config.db_path, "./society_overrides.db");
         assert_eq!(config.prefix, "!");
         assert!(!config.sample_mode);
@@ -124,15 +136,19 @@ mod tests {
         set_env("MATRIX_HOMESERVER", "http://matrix:8008");
         set_env("MATRIX_USER_ID", "@bot:e2e.local");
         set_env("RPC_URL", "ws://chopsticks:8000");
+        set_env("PEOPLE_RPC_URL", "ws://people:8000");
         set_env("DB_PATH", "/tmp/society.db");
         set_env("PREFIX", "?");
+        set_env("PROTECTED_ROOMS", "!lounge:example.org, #community:example.org");
 
         let config = Config::from_process_env().unwrap();
         assert_eq!(config.matrix_homeserver, "http://matrix:8008");
         assert_eq!(config.matrix_user_id, "@bot:e2e.local");
         assert_eq!(config.rpc_url, "ws://chopsticks:8000");
+        assert_eq!(config.people_rpc_url, "ws://people:8000");
         assert_eq!(config.db_path, "/tmp/society.db");
         assert_eq!(config.prefix, "?");
+        assert_eq!(config.protected_rooms, ["!lounge:example.org", "#community:example.org"]);
         assert!(!config.sample_mode);
 
         clear_env();
@@ -226,9 +242,11 @@ mod tests {
         for name in [
             "MATRIX_ROOM",
             "MATRIX_TOKEN",
+            "PROTECTED_ROOMS",
             "MATRIX_HOMESERVER",
             "MATRIX_USER_ID",
             "RPC_URL",
+            "PEOPLE_RPC_URL",
             "DB_PATH",
             "PREFIX",
         ] {
