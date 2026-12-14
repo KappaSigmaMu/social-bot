@@ -227,7 +227,7 @@ def main():
     wait_for_bot_initial_sync()
     startup = wait_for_new_response(0, lambda body: body.startswith("ROUND "), "startup round root")
     startup_round = int(startup["body"].split("\n", 1)[0].removeprefix("ROUND "))
-    assert "Updates for this round will be added to this thread." in startup["body"], startup
+    assert "Events for this round will be added to this thread." in startup["body"], startup
     restart_bot()
     assert_command("ping after startup restart", "!ping", lambda body: body.startswith("Pong!"), startup["event_id"])
     assert_automatic_threads([startup])

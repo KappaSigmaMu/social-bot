@@ -383,7 +383,7 @@ pub(crate) mod tests {
         assert_eq!(first, second, "a retry reuses the transaction");
         let body = second.1["body"].as_str().unwrap();
         assert!(body.starts_with("ROUND 159\n"), "{body}");
-        assert!(body.ends_with("Last updated at block 1."), "{body}");
+        assert!(body.ends_with("(Last updated at block 1)."), "{body}");
         assert_eq!(second.1["m.mentions"]["user_ids"], serde_json::json!([]));
         assert!(requests.try_recv().is_err());
     }
