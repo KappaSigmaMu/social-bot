@@ -101,17 +101,17 @@ pub struct RoundHeader<'a> {
 
 pub fn round_header_message(header: &RoundHeader<'_>) -> String {
     format!(
-        "**ROUND {}**\n{}\n{}\n**Candidate skeptic:** {}\n{}\n**Defender skeptic:** {}\n\
-         Ends at block {} (in {}).\n\n\
+        "**ROUND {}**\nEnds at block {} (in {}).\n\n{}\n\n{}\n**Candidate skeptic:** {}\n\n\
+         {}\n**Defender skeptic:** {}\n\n\
          Updates for this round will be added to this thread.",
         header.round,
+        format_block(header.round_end),
+        format_short_duration(header.blocks_left),
         candidates_message(header.candidates),
         head_message(header.head),
         format_account(header.candidate_skeptic),
         defender_message(header.defender),
         format_account(header.defender.skeptic.as_deref()),
-        format_block(header.round_end),
-        format_short_duration(header.blocks_left),
     )
 }
 
@@ -372,9 +372,10 @@ mod tests {
         });
         assert_eq!(
             message,
-            "**ROUND 159**\n**Candidates**\n· `cand (@c:x)` — 120 KSM · 18 approvals · 4 rejections\n\
-             **Head:** `head`\n**Candidate skeptic:** `cskep`\n**Defender:** `def`\n· 1 approval · 0 rejections\n\
-             **Defender skeptic:** `dskep`\nEnds at block 36,590,400 (in 6d 3h).\n\n\
+            "**ROUND 159**\nEnds at block 36,590,400 (in 6d 3h).\n\n\
+             **Candidates**\n· `cand (@c:x)` — 120 KSM · 18 approvals · 4 rejections\n\n\
+             **Head:** `head`\n**Candidate skeptic:** `cskep`\n\n\
+             **Defender:** `def`\n· 1 approval · 0 rejections\n**Defender skeptic:** `dskep`\n\n\
              Updates for this round will be added to this thread."
         );
         assert!(!message.to_lowercase().contains("challenge round"));
