@@ -103,7 +103,7 @@ pub fn round_header_message(header: &RoundHeader<'_>) -> String {
     format!(
         "**ROUND {}**\nEnds at block {} (in {}).\n\n{}\n\n{}\n**Candidate skeptic:** {}\n\n\
          {}\n**Defender skeptic:** {}\n\n\
-         This message will be edited with updates for the current round.\n\
+         This message will be edited with updates for the current round. \
          Events for this round will be added to this thread.",
         header.round,
         format_block(header.round_end),
@@ -377,7 +377,7 @@ mod tests {
              **Candidates**\n· `cand (@c:x)` — 120 KSM · 18 approvals · 4 rejections\n\n\
              **Head:** `head`\n**Candidate skeptic:** `cskep`\n\n\
              **Defender:** `def`\n· 1 approval · 0 rejections\n**Defender skeptic:** `dskep`\n\n\
-             This message will be edited with updates for the current round.\n\
+             This message will be edited with updates for the current round. \
              Events for this round will be added to this thread."
         );
         assert!(!message.to_lowercase().contains("challenge round"));
