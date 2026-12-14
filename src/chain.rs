@@ -279,19 +279,46 @@ impl SubxtKusama {
         .with_context(|| format!("connecting to Kusama RPC {url}"))?;
 
         let backend = LegacyBackend::<PolkadotConfig>::builder().build(rpc_client);
-        OnlineClient::<PolkadotConfig>::from_backend(Arc::new(backend))
+        let client = OnlineClient::<PolkadotConfig>::from_backend(Arc::new(backend))
             .await
-            .with_context(|| format!("initializing legacy RPC client for {url}"))
+            .with_context(|| format!("initializing legacy RPC client for {url}"))?;
+        // Loads the runtime metadata once. Otherwise the first concurrent reads
+        // each download it, which takes tens of seconds on a slow link.
+        client
+            .at_current_block()
+            .await
+            .with_context(|| format!("loading runtime metadata from {url}"))?;
+        Ok(client)
     }
 
     pub async fn connect(url: &str, people_url: &str) -> Result<Self> {
-        let api = Self::connect_client(url).await?;
+        let (api, people) = tokio::join!(Self::connect_client(url), Self::connect_client(people_url));
+        let people = people
+            .inspect_err(|err| {
+                warn!(?err, people_url, "People RPC connection failed; retrying on the next identity lookup")
+            })
+            .ok();
         Ok(Self {
             rpc_url: url.to_owned(),
-            api: Arc::new(RwLock::new(api)),
+            api: Arc::new(RwLock::new(api?)),
             people_rpc_url: people_url.to_owned(),
-            people_api: Arc::new(RwLock::new(None)),
+            people_api: Arc::new(RwLock::new(people)),
         })
+    }
+
+    /// A handle to the People client, connecting it first if needed.
+    /// Lookups clone it rather than hold the lock, so they run concurrently.
+    async fn people_client(&self) -> Result<OnlineClient<PolkadotConfig>> {
+        if let Some(client) = self.people_api.read().await.as_ref() {
+            return Ok(client.clone());
+        }
+        let mut slot = self.people_api.write().await;
+        if let Some(client) = slot.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = Self::connect_client(&self.people_rpc_url).await?;
+        *slot = Some(client.clone());
+        Ok(client)
     }
 
     pub async fn connect_with_retry(url: &str, people_url: &str) -> Self {
@@ -586,8 +613,6 @@ impl ChainData for SubxtKusama {
 
     async fn round_snapshot(&self) -> Result<RoundSnapshot> {
         let at = self.client().await.at_current_block().await?;
-        let timing = society_timing(&at).await?;
-        let round = storage_u64(&at, "RoundCount").await?;
         let account = |entry: &'static str| {
             let at = &at;
             async move {
@@ -603,52 +628,69 @@ impl ChainData for SubxtKusama {
                     .transpose()
             }
         };
-        let head = account("Head").await?;
-        let candidate_skeptic = account("Skeptic").await?;
-        let storage_client = at.storage();
-        let mut iter = storage_client
-            .iter(storage::<Vec<Value>, Value>("Society", "Candidates"), Vec::<Value>::new())
-            .await?;
-        let mut candidates = Vec::new();
-        while let Some(item) = iter.next().await {
-            let pair = item?;
-            let account = account_from_key(pair.key_bytes())
-                .ok_or_else(|| anyhow!("malformed Society::Candidates account key"))?;
-            let json = value_to_json(pair.value().decode()?)?;
-            candidates.push(RoundCandidate {
-                address: encode_account_id(&account, KUSAMA_SS58_PREFIX),
-                round: required_u64(&json, "round")?,
-                bid_plancks: find_u128_by_key(&json, "bid").unwrap_or_default(),
-                tally: decode_tally(
-                    json.get("tally").ok_or_else(|| anyhow!("missing candidacy tally"))?,
-                )?,
-                drop_deadline: candidate_drop_deadline(&json, round, &timing)?,
-            });
-        }
-        let defender = match fetch_at(&at, "Society", "Defending").await? {
-            None => None,
-            Some(value) => {
-                let json = value_to_json(value)?;
-                let fields = defender_fields(&json)?;
-                let account = decode_account(&fields[0]).ok_or_else(|| anyhow!("invalid defender"))?;
-                let skeptic =
-                    decode_account(&fields[1]).ok_or_else(|| anyhow!("invalid defender skeptic"))?;
-                // DefenderVotes is keyed by ChallengeRoundCount, not RoundCount.
-                let challenge_round = storage_u64(&at, "ChallengeRoundCount").await?;
-                Some(RoundDefender {
-                    address: encode_account_id(&account, KUSAMA_SS58_PREFIX),
-                    skeptic: encode_account_id(&skeptic, KUSAMA_SS58_PREFIX),
-                    skeptic_voted: fetch_keyed_at(
-                        &at,
-                        "DefenderVotes",
-                        vec![Value::u128(challenge_round.into()), Value::from_bytes(skeptic)],
-                    )
-                    .await?
-                    .is_some(),
-                    tally: decode_tally(&fields[2])?,
-                })
+        let candidate_entries = async {
+            let storage_client = at.storage();
+            let mut iter = storage_client
+                .iter(storage::<Vec<Value>, Value>("Society", "Candidates"), Vec::<Value>::new())
+                .await?;
+            let mut entries = Vec::new();
+            while let Some(item) = iter.next().await {
+                let pair = item?;
+                let account = account_from_key(pair.key_bytes())
+                    .ok_or_else(|| anyhow!("malformed Society::Candidates account key"))?;
+                entries.push((account, value_to_json(pair.value().decode()?)?));
             }
+            Ok::<_, anyhow::Error>(entries)
         };
+        let defender = async {
+            // DefenderVotes is keyed by ChallengeRoundCount, not RoundCount.
+            let (defending, challenge_round) = tokio::try_join!(
+                fetch_at(&at, "Society", "Defending"),
+                storage_u64(&at, "ChallengeRoundCount"),
+            )?;
+            let Some(value) = defending else {
+                return Ok::<_, anyhow::Error>(None);
+            };
+            let json = value_to_json(value)?;
+            let fields = defender_fields(&json)?;
+            let account = decode_account(&fields[0]).ok_or_else(|| anyhow!("invalid defender"))?;
+            let skeptic = decode_account(&fields[1]).ok_or_else(|| anyhow!("invalid defender skeptic"))?;
+            Ok(Some(RoundDefender {
+                address: encode_account_id(&account, KUSAMA_SS58_PREFIX),
+                skeptic: encode_account_id(&skeptic, KUSAMA_SS58_PREFIX),
+                skeptic_voted: fetch_keyed_at(
+                    &at,
+                    "DefenderVotes",
+                    vec![Value::u128(challenge_round.into()), Value::from_bytes(skeptic)],
+                )
+                .await?
+                .is_some(),
+                tally: decode_tally(&fields[2])?,
+            }))
+        };
+        // Each read is an RPC round trip on the same block; run them together.
+        let (timing, round, head, candidate_skeptic, candidate_entries, defender) = tokio::try_join!(
+            society_timing(&at),
+            storage_u64(&at, "RoundCount"),
+            account("Head"),
+            account("Skeptic"),
+            candidate_entries,
+            defender,
+        )?;
+        let candidates = candidate_entries
+            .into_iter()
+            .map(|(account, json)| {
+                Ok(RoundCandidate {
+                    address: encode_account_id(&account, KUSAMA_SS58_PREFIX),
+                    round: required_u64(&json, "round")?,
+                    bid_plancks: find_u128_by_key(&json, "bid").unwrap_or_default(),
+                    tally: decode_tally(
+                        json.get("tally").ok_or_else(|| anyhow!("missing candidacy tally"))?,
+                    )?,
+                    drop_deadline: candidate_drop_deadline(&json, round, &timing)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(RoundSnapshot {
             block_number: timing.now,
             round,
@@ -839,12 +881,9 @@ impl ChainData for SubxtKusama {
 
     async fn identity_matrix_handle(&self, address: &str) -> Result<Option<String>> {
         let account = decode_account_id(address).ok_or_else(|| anyhow!("invalid SS58 address"))?;
-        let mut client = self.people_api.write().await;
-        if client.is_none() {
-            *client = Some(Self::connect_client(&self.people_rpc_url).await?);
-        }
+        let client = self.people_client().await?;
         let result = async {
-            let at = client.as_ref().unwrap().at_current_block().await?;
+            let at = client.at_current_block().await?;
             let at = &at;
             resolve_identity(account, |entry, account| async move {
                 at.storage()
@@ -863,7 +902,7 @@ impl ChainData for SubxtKusama {
         .await;
         if result.is_err() {
             // A disconnected People client must not poison all subsequent lookups.
-            *client = None;
+            *self.people_api.write().await = None;
         }
         result
     }

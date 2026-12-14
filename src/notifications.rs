@@ -6,11 +6,19 @@ use crate::reminders::{ReminderKind, claimable, due_reminders};
 use crate::store::OverrideStore;
 use anyhow::{Result, anyhow};
 use blake2::{Blake2b512, Digest};
+use futures::future::try_join_all;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::sleep;
 use tracing::error;
+
+async fn display_optional<C: ChainData>(society: &Society<C>, address: Option<&str>) -> Result<Option<String>> {
+    match address {
+        Some(address) => society.format_account_display(address).await.map(Some),
+        None => Ok(None),
+    }
+}
 
 pub struct Notifications {
     matrix: MatrixClient,
@@ -73,27 +81,33 @@ impl Notifications {
     }
 
     async fn render_header<C: ChainData>(society: &Society<C>, snapshot: &RoundSnapshot) -> Result<String> {
-        let display = async |address: &str| society.format_account_display(address).await;
-        let mut candidates = Vec::with_capacity(snapshot.candidates.len());
-        for candidate in &snapshot.candidates {
-            candidates.push(Candidate {
-                address_or_handle: display(&candidate.address).await?,
+        // Each handle lookup is a few RPC round trips; resolve them together.
+        let (candidate_displays, head, candidate_skeptic, defender_display, defender_skeptic) = tokio::try_join!(
+            try_join_all(
+                snapshot
+                    .candidates
+                    .iter()
+                    .map(|candidate| society.format_account_display(&candidate.address)),
+            ),
+            display_optional(society, snapshot.head.as_deref()),
+            display_optional(society, snapshot.candidate_skeptic.as_deref()),
+            display_optional(society, snapshot.defender.as_ref().map(|defender| defender.address.as_str())),
+            display_optional(society, snapshot.defender.as_ref().map(|defender| defender.skeptic.as_str())),
+        )?;
+        let candidates: Vec<Candidate> = snapshot
+            .candidates
+            .iter()
+            .zip(candidate_displays)
+            .map(|(candidate, address_or_handle)| Candidate {
+                address_or_handle,
                 bid_plancks: candidate.bid_plancks,
                 tally: candidate.tally.clone(),
-            });
-        }
-        let head = match &snapshot.head {
-            Some(head) => Some(display(head).await?),
-            None => None,
-        };
-        let candidate_skeptic = match &snapshot.candidate_skeptic {
-            Some(skeptic) => Some(display(skeptic).await?),
-            None => None,
-        };
+            })
+            .collect();
         let defender = match &snapshot.defender {
             Some(defender) => Defender {
-                address_or_handle: Some(display(&defender.address).await?),
-                skeptic: Some(display(&defender.skeptic).await?),
+                address_or_handle: defender_display,
+                skeptic: defender_skeptic,
                 tally: defender.tally.clone(),
             },
             None => Defender {
