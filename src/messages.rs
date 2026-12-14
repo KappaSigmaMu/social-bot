@@ -117,7 +117,7 @@ pub fn round_header_message(header: &RoundHeader<'_>) -> String {
 }
 
 pub fn round_header_footer(block: u64) -> String {
-    format!("\n(Last updated at block {}).", format_block(block))
+    format!("\n\n(Last updated at block {}).", format_block(block))
 }
 
 pub fn claim_open_message(round: u64, accounts: &[String]) -> String {
