@@ -2,11 +2,25 @@ use anyhow::Result;
 use element_bot::chain::{Society, SubxtKusama};
 use element_bot::config::Config;
 use element_bot::logging;
-use element_bot::matrix::{Dm, MatrixClient};
+use element_bot::matrix::{CommandGate, MatrixClient};
 use element_bot::notifications::Notifications;
 use element_bot::ratelimit::SystemClock;
 use element_bot::store::OverrideStore;
 use std::sync::Arc;
+use tokio::signal::unix::{SignalKind, signal};
+use tracing::info;
+
+/// Waits for a signal that stops the bot, so every exit leaves a log line.
+async fn shutdown_signal() -> Result<&'static str> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    Ok(tokio::select! {
+        _ = terminate.recv() => "SIGTERM",
+        _ = interrupt.recv() => "SIGINT",
+        _ = hangup.recv() => "SIGHUP",
+    })
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -19,10 +33,6 @@ async fn main() -> Result<()> {
         config.matrix_user_id.clone(),
     )?;
     let room_id = matrix.resolve_room_id(&config.matrix_room).await?;
-    let mut protected_rooms = std::collections::HashSet::new();
-    for room in &config.protected_rooms {
-        protected_rooms.insert(matrix.resolve_room_id(room).await?);
-    }
 
     if config.sample_mode {
         matrix
@@ -88,8 +98,13 @@ async fn main() -> Result<()> {
             .await;
     });
 
-    let dm = Dm::new(config.limits, config.matrix_user_id, room_id.clone(), protected_rooms, Arc::new(SystemClock));
-    matrix
-        .run(&room_id, &config.prefix, society, notifications, dm)
-        .await
+    let gate = CommandGate::new(config.limits, room_id.clone(), Arc::new(SystemClock));
+    let poi_dir = std::path::Path::new(&config.poi_dir);
+    tokio::select! {
+        result = matrix.run(&room_id, &config.prefix, society, poi_dir, gate) => result,
+        signal = shutdown_signal() => {
+            info!(signal = signal?, "shutting down");
+            Ok(())
+        }
+    }
 }

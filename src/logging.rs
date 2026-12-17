@@ -32,6 +32,13 @@ pub fn init(service: &str) -> WorkerGuard {
         )
         .init();
 
+    // Panics in spawned tasks don't stop the process; log them like any other error.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        tracing::error!(%panic, "panicked");
+        default_hook(panic);
+    }));
+
     guard
 }
 

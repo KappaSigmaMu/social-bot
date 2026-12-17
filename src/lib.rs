@@ -14,5 +14,4 @@ pub mod reminders;
 pub mod ratelimit;
 pub mod room_archive;
 pub mod ss58;
-mod signatures;
 pub mod store;

@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::models::{CandidatePeriod, CandidatePeriodKind, MemberState};
+    use crate::models::{MemberState, Tally};
 
     #[test]
     fn displays_member_states() {
@@ -11,19 +11,10 @@ mod tests {
     }
 
     #[test]
-    fn calculates_voting_and_claim_periods() {
-        let start = CandidatePeriod::from_block(0);
-        assert_eq!(start.kind, CandidatePeriodKind::Voting);
-        assert_eq!(start.voting_blocks_left, 72_000);
-        assert_eq!(start.claim_blocks_left, 28_800);
-        assert_eq!(start.challenge_blocks_left(), 100_800);
-        assert_eq!(start.voting_time_left().as_secs(), 432_000);
-        assert_eq!(start.claim_time_left().as_secs(), 172_800);
-        assert_eq!(start.challenge_time_left().as_secs(), 604_800);
-
-        let claim = CandidatePeriod::from_block(72_000);
-        assert_eq!(claim.kind, CandidatePeriodKind::Claim);
-        assert_eq!(claim.voting_blocks_left, 0);
-        assert_eq!(claim.claim_blocks_left, 28_800);
+    fn clear_outcomes_need_a_two_to_one_margin() {
+        let tally = |approvals, rejections| Tally { approvals, rejections };
+        assert!(!tally(0, 0).clear_approval() && !tally(0, 0).clear_rejection());
+        assert!(tally(2, 1).clear_approval() && !tally(3, 2).clear_approval());
+        assert!(tally(0, 1).clear_rejection() && !tally(1, 1).clear_rejection());
     }
 }

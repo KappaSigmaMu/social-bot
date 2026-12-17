@@ -48,10 +48,7 @@ pub struct Limits {
     pub room: BucketSpec,
     pub sender: BucketSpec,
     pub global: BucketSpec,
-    pub invite_sender: BucketSpec,
-    pub invite_global: BucketSpec,
     pub notice_window: Duration,
-    pub max_dm_rooms: usize,
     pub max_message_len: usize,
 }
 
@@ -61,10 +58,7 @@ impl Default for Limits {
             room: BucketSpec::new(10, 3),
             sender: BucketSpec::new(5, 6),
             global: BucketSpec::new(30, 1),
-            invite_sender: BucketSpec::new(2, 1_200),
-            invite_global: BucketSpec::new(10, 180),
             notice_window: Duration::from_secs(60),
-            max_dm_rooms: 500,
             max_message_len: 1_000,
         }
     }
@@ -96,11 +90,8 @@ impl Limits {
             room: bucket("RATE_LIMIT_ROOM", default.room)?,
             sender: bucket("RATE_LIMIT_SENDER", default.sender)?,
             global: bucket("RATE_LIMIT_GLOBAL", default.global)?,
-            invite_sender: bucket("RATE_LIMIT_INVITE_SENDER", default.invite_sender)?,
-            invite_global: bucket("RATE_LIMIT_INVITE_GLOBAL", default.invite_global)?,
             notice_window: Duration::from_secs(number("RATE_LIMIT_NOTICE_WINDOW_SECS", default.notice_window.as_secs())?),
-            max_dm_rooms: number("DM_MAX_ROOMS", default.max_dm_rooms as u64)? as usize,
-            max_message_len: number("DM_MAX_MESSAGE_LEN", default.max_message_len as u64)? as usize,
+            max_message_len: number("MAX_COMMAND_LEN", default.max_message_len as u64)? as usize,
         })
     }
 }
@@ -421,13 +412,13 @@ pub(crate) mod tests {
 
     #[test]
     fn limits_parse_from_env_with_defaults() {
-        let vars: HashMap<&str, &str> = [("RATE_LIMIT_SENDER_BURST", "9"), ("RATE_LIMIT_INVITE_GLOBAL_REFILL_SECS", "30"), ("DM_MAX_ROOMS", "7")].into();
+        let vars: HashMap<&str, &str> = [("RATE_LIMIT_SENDER_BURST", "9"), ("RATE_LIMIT_GLOBAL_REFILL_SECS", "30"), ("MAX_COMMAND_LEN", "7")].into();
         let limits = Limits::from_lookup(|name| vars.get(name).map(|value| value.to_string())).unwrap();
         assert_eq!(limits.sender, BucketSpec::new(9, 6));
-        assert_eq!(limits.invite_global, BucketSpec::new(10, 30));
-        assert_eq!(limits.max_dm_rooms, 7);
+        assert_eq!(limits.global, BucketSpec::new(30, 30));
+        assert_eq!(limits.max_message_len, 7);
         assert_eq!(limits.room, Limits::default().room);
         assert!(Limits::from_lookup(|name| (name == "RATE_LIMIT_GLOBAL_BURST").then(|| "0".into())).is_err());
-        assert!(Limits::from_lookup(|name| (name == "DM_MAX_MESSAGE_LEN").then(|| "lots".into())).is_err());
+        assert!(Limits::from_lookup(|name| (name == "MAX_COMMAND_LEN").then(|| "lots".into())).is_err());
     }
 }

@@ -1,5 +1,4 @@
 use std::fmt;
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberState {
@@ -20,59 +19,8 @@ impl fmt::Display for MemberState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CandidatePeriodKind {
-    Voting,
-    Claim,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CandidatePeriod {
-    pub kind: CandidatePeriodKind,
-    pub voting_blocks_left: u64,
-    pub claim_blocks_left: u64,
-}
-
-impl CandidatePeriod {
-    pub const VOTE_PERIOD_BLOCKS: u64 = 72_000;
-    pub const CLAIM_PERIOD_BLOCKS: u64 = 28_800;
-    pub const SECONDS_PER_BLOCK: u64 = 6;
-
-    pub fn from_block(block: u64) -> Self {
-        let cycle = Self::VOTE_PERIOD_BLOCKS + Self::CLAIM_PERIOD_BLOCKS;
-        let position = block % cycle;
-
-        if position < Self::VOTE_PERIOD_BLOCKS {
-            Self {
-                kind: CandidatePeriodKind::Voting,
-                voting_blocks_left: Self::VOTE_PERIOD_BLOCKS - position,
-                claim_blocks_left: Self::CLAIM_PERIOD_BLOCKS,
-            }
-        } else {
-            Self {
-                kind: CandidatePeriodKind::Claim,
-                voting_blocks_left: 0,
-                claim_blocks_left: cycle - position,
-            }
-        }
-    }
-
-    pub fn voting_time_left(&self) -> Duration {
-        Duration::from_secs(self.voting_blocks_left * Self::SECONDS_PER_BLOCK)
-    }
-
-    pub fn claim_time_left(&self) -> Duration {
-        Duration::from_secs(self.claim_blocks_left * Self::SECONDS_PER_BLOCK)
-    }
-
-    pub fn challenge_blocks_left(&self) -> u64 {
-        self.voting_blocks_left + self.claim_blocks_left
-    }
-
-    pub fn challenge_time_left(&self) -> Duration {
-        Duration::from_secs(self.challenge_blocks_left() * Self::SECONDS_PER_BLOCK)
-    }
-}
+/// Kusama relay blocks, which drive Society timing on Asset Hub.
+pub const SECONDS_PER_BLOCK: u64 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tally {
@@ -91,44 +39,6 @@ impl Tally {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VoteSummary {
-    pub tally: Tally,
-    pub voters: u64,
-    pub active: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WeeklyCandidate {
-    pub address: String,
-    pub round: u64,
-    pub tally: Tally,
-    pub skeptic_vote: Option<bool>,
-    pub skeptic_struck: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WeeklyDefender {
-    pub address: String,
-    pub skeptic: String,
-    pub self_voted: bool,
-    pub skeptic_vote: Option<bool>,
-    pub tally: Tally,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WeeklySnapshot {
-    pub block_number: u64,
-    pub cycle: u64,
-    pub round: u64,
-    pub challenge_period: u64,
-    pub next_challenge: u64,
-    pub voting: bool,
-    pub candidate_skeptic: Option<String>,
-    pub candidates: Vec<WeeklyCandidate>,
-    pub defender: Option<WeeklyDefender>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub address_or_handle: String,
     pub bid_plancks: u128,
@@ -141,6 +51,21 @@ pub struct Bid {
     pub bid_plancks: u128,
 }
 
+/// How a candidacy left `Society::Candidates`. The pallet emits no event for
+/// any of these, so the bot reads the calls in the blocks where it happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CandidacyOutcome {
+    Claimed,
+    Bestowed,
+    /// Became a member through a call the bot could not identify.
+    Inducted,
+    Resigned,
+    Kicked,
+    Dropped,
+    /// Removed through a call the bot could not identify.
+    Removed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SocietyEventKind {
     Bid,
@@ -151,9 +76,8 @@ pub enum SocietyEventKind {
     ChallengeResult,
     CandidateVote,
     DefenderVote,
-    Inducted,
-    CandidateRemoved,
-    Challenged,
+    CandidacyEnded,
+    RoundStarted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -197,8 +121,7 @@ pub enum SocietyEvent {
         id: SocietyEventId,
         block_number: u64,
         defender: String,
-        summary: VoteSummary,
-        suspended: bool,
+        tally: Tally,
     },
     CandidateVote {
         id: SocietyEventId,
@@ -214,19 +137,16 @@ pub enum SocietyEvent {
         defender: Option<String>,
         approve: bool,
     },
-    Inducted {
+    CandidacyEnded {
         id: SocietyEventId,
         block_number: u64,
         address: String,
+        outcome: CandidacyOutcome,
     },
-    CandidateRemoved {
+    /// `RoundCount` changed: a new round thread opens.
+    RoundStarted {
         id: SocietyEventId,
-        block_number: u64,
-        address: String,
-    },
-    Challenged {
-        id: SocietyEventId,
-        cycle: u64,
+        round: u64,
     },
 }
 
@@ -241,32 +161,45 @@ impl SocietyEvent {
             | Self::ChallengeResult { id, .. }
             | Self::CandidateVote { id, .. }
             | Self::DefenderVote { id, .. }
-            | Self::Inducted { id, .. }
-            | Self::CandidateRemoved { id, .. }
-            | Self::Challenged { id, .. } => id,
+            | Self::CandidacyEnded { id, .. }
+            | Self::RoundStarted { id, .. } => id,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReminderCandidate {
+pub struct RoundCandidate {
     pub address: String,
-    /// First block when a clearly rejected application can be publicly dropped.
-    pub deadline_block: u64,
+    /// The intake round the candidate joined in.
+    pub round: u64,
+    pub bid_plancks: u128,
+    pub tally: Tally,
+    /// First relay block when anyone can `drop_candidate` this clearly rejected candidacy.
+    pub drop_deadline: Option<u64>,
 }
 
-/// All block numbers use six-second Kusama relay blocks: System on the relay
-/// runtime, RelaychainDataProvider on Asset Hub. No on-chain PoI is inferred.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReminderSnapshot {
+pub struct RoundDefender {
+    pub address: String,
+    pub skeptic: String,
+    pub skeptic_voted: bool,
+    pub tally: Tally,
+}
+
+/// Society state at one block. Block numbers are Kusama relay blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundSnapshot {
     pub block_number: u64,
-    /// Society ChallengeRoundCount, independent of the calendar week.
-    pub cycle: u64,
-    /// Society RoundCount, independent of the challenge round.
-    pub period_cycle: u64,
-    pub defender: Option<String>,
-    pub defender_deadline_block: u64,
-    pub candidates: Vec<ReminderCandidate>,
+    /// `RoundCount`: the number shown as ROUND n.
+    pub round: u64,
+    pub next_intake: u64,
+    pub next_challenge: u64,
+    /// The current round's candidates cannot claim yet (the pallet's voting span).
+    pub claims_locked: bool,
+    pub head: Option<String>,
+    pub candidate_skeptic: Option<String>,
+    pub candidates: Vec<RoundCandidate>,
+    pub defender: Option<RoundDefender>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

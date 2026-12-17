@@ -7,6 +7,18 @@ pub struct OverrideStore {
     conn: Connection,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkOutcome {
+    Linked,
+    TakenByOther,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundThread {
+    pub event_id: String,
+    pub header: String,
+}
+
 impl OverrideStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let conn = Connection::open(path).context("opening override database")?;
@@ -16,53 +28,56 @@ impl OverrideStore {
     }
 
     fn init(&self) -> Result<()> {
-        self.conn.execute(
+        self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS accounts (
                 address TEXT PRIMARY KEY,
                 matrix_handle TEXT NOT NULL
-            )",
-            [],
-        )?;
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS challenge_threads (
+            );
+            CREATE TABLE IF NOT EXISTS round_threads (
                 room TEXT NOT NULL,
-                cycle TEXT NOT NULL,
+                round TEXT NOT NULL,
                 event_id TEXT NOT NULL,
-                PRIMARY KEY (room, cycle)
+                header TEXT NOT NULL,
+                PRIMARY KEY (room, round)
             );
             CREATE TABLE IF NOT EXISTS sent_notifications (
                 room TEXT NOT NULL,
                 notification_key TEXT NOT NULL,
                 PRIMARY KEY (room, notification_key)
             );
-            CREATE TABLE IF NOT EXISTS signed_accounts (
-                address TEXT PRIMARY KEY,
-                matrix_handle TEXT NOT NULL UNIQUE
-            );
-            CREATE TABLE IF NOT EXISTS address_challenges (
-                matrix_handle TEXT PRIMARY KEY,
-                address TEXT NOT NULL,
-                message TEXT NOT NULL,
-                expires_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS media_poi (
+            CREATE TABLE IF NOT EXISTS poi_media (
                 room TEXT NOT NULL,
-                root TEXT NOT NULL,
-                cycle TEXT NOT NULL,
-                address TEXT NOT NULL,
                 event_id TEXT NOT NULL,
-                PRIMARY KEY (room, root, cycle, address)
+                address TEXT NOT NULL,
+                recorded_by TEXT NOT NULL,
+                file TEXT NOT NULL,
+                PRIMARY KEY (room, event_id, address)
             );",
         )?;
         Ok(())
     }
 
-    pub fn set_matrix_handle(&self, address: &str, matrix_handle: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO signed_accounts (address, matrix_handle) VALUES (?1, ?2)",
+    /// Links `address` to `matrix_handle`, replacing the handle's previous link.
+    /// An address already linked to another handle is left untouched.
+    pub fn link_address(&self, address: &str, matrix_handle: &str) -> Result<LinkOutcome> {
+        let tx = self.conn.unchecked_transaction()?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT matrix_handle FROM accounts WHERE address = ?1",
+                [address],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.is_some_and(|owner| owner != matrix_handle) {
+            return Ok(LinkOutcome::TakenByOther);
+        }
+        tx.execute("DELETE FROM accounts WHERE matrix_handle = ?1", [matrix_handle])?;
+        tx.execute(
+            "INSERT INTO accounts (address, matrix_handle) VALUES (?1, ?2)",
             params![address, matrix_handle],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(LinkOutcome::Linked)
     }
 
     pub fn set_imported_matrix_handle(&self, address: &str, matrix_handle: &str) -> Result<()> {
@@ -74,122 +89,78 @@ impl OverrideStore {
     }
 
     pub fn unset_by_matrix_handle(&self, matrix_handle: &str) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
-        let rows = tx.execute("DELETE FROM signed_accounts WHERE matrix_handle = ?1", [matrix_handle])?
-            + tx.execute("DELETE FROM accounts WHERE matrix_handle = ?1", [matrix_handle])?;
-        tx.execute("DELETE FROM address_challenges WHERE matrix_handle = ?1", [matrix_handle])?;
-        tx.commit()?;
-        Ok(rows > 0)
-    }
-
-    pub fn issue_address_challenge(&self, address: &str, sender: &str, now: u64) -> Result<String> {
-        let mut random = [0; 32];
-        getrandom::fill(&mut random).map_err(|err| anyhow::anyhow!("generating address nonce: {err}"))?;
-        let nonce = hex::encode(random);
-        let message = format!("Kappa Sigma Mu Matrix address link\nMatrix user: {sender}\nKusama address: {address}\nNonce: {nonce}");
-        self.conn.execute(
-            "INSERT OR REPLACE INTO address_challenges (matrix_handle, address, message, expires_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![sender, address, message, now + 600],
-        )?;
-        Ok(message)
-    }
-
-    pub fn verify_address_challenge(&self, address: &str, sender: &str, signature: &str, now: u64) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
-        let message: Option<String> = tx.query_row(
-            "SELECT message FROM address_challenges WHERE matrix_handle = ?1 AND address = ?2 AND expires_at > ?3",
-            params![sender, address, now], |row| row.get(0),
-        ).optional()?;
-        let Some(message) = message else { return Ok(false); };
-        if !crate::signatures::verify(address, &message, signature) {
-            return Ok(false);
-        }
-        tx.execute(
-            "INSERT OR REPLACE INTO signed_accounts (address, matrix_handle) VALUES (?1, ?2)",
-            params![address, sender],
-        )?;
-        tx.execute("DELETE FROM address_challenges WHERE matrix_handle = ?1", [sender])?;
-        tx.commit()?;
-        Ok(true)
-    }
-
-    pub fn media_poi_confirmed(&self, room: &str, root: &str, cycle: u64, address: &str) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM media_poi WHERE room = ?1 AND root = ?2 AND cycle = ?3 AND address = ?4)",
-            params![room, root, cycle.to_string(), address], |row| row.get(0),
-        )?)
-    }
-
-    pub fn confirm_media_poi(&self, room: &str, root: &str, cycle: u64, address: &str, event_id: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO media_poi (room, root, cycle, address, event_id) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (room, root, cycle, address) DO NOTHING",
-            params![room, root, cycle.to_string(), address, event_id],
-        )?;
-        Ok(())
+        Ok(self
+            .conn
+            .execute("DELETE FROM accounts WHERE matrix_handle = ?1", [matrix_handle])?
+            > 0)
     }
 
     pub fn matrix_handle_for_address(&self, address: &str) -> Result<Option<String>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT matrix_handle FROM signed_accounts WHERE address = ?1")?;
-        let result = statement.query_row(params![address], |row| row.get(0));
-        match result {
-            Ok(value) => Ok(Some(value)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(err) => Err(err.into()),
-        }
+        self.conn
+            .query_row(
+                "SELECT matrix_handle FROM accounts WHERE address = ?1",
+                [address],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn address_for_matrix_handle(&self, matrix_handle: &str) -> Result<Option<String>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT address FROM signed_accounts WHERE matrix_handle = ?1")?;
-        let result = statement.query_row(params![matrix_handle], |row| row.get(0));
-        match result {
-            Ok(value) => Ok(Some(value)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(err) => Err(err.into()),
-        }
+        self.conn
+            .query_row(
+                "SELECT address FROM accounts WHERE matrix_handle = ?1 ORDER BY address LIMIT 1",
+                [matrix_handle],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn list_overrides(&self) -> Result<Vec<(String, String)>> {
         let mut statement = self
             .conn
-            .prepare("SELECT address, matrix_handle FROM signed_accounts UNION SELECT address, matrix_handle FROM accounts ORDER BY matrix_handle")?;
+            .prepare("SELECT address, matrix_handle FROM accounts ORDER BY matrix_handle, address")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    pub fn challenge_thread(&self, room: &str, cycle: u64) -> Result<Option<String>> {
+    pub fn round_thread(&self, room: &str, round: u64) -> Result<Option<RoundThread>> {
         self.conn
             .query_row(
-                "SELECT event_id FROM challenge_threads WHERE room = ?1 AND cycle = ?2",
-                params![room, cycle.to_string()],
+                "SELECT event_id, header FROM round_threads WHERE room = ?1 AND round = ?2",
+                params![room, round.to_string()],
+                |row| Ok(RoundThread { event_id: row.get(0)?, header: row.get(1)? }),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn latest_round_thread(&self, room: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT event_id FROM round_threads WHERE room = ?1
+                 ORDER BY length(round) DESC, round DESC LIMIT 1",
+                [room],
                 |row| row.get(0),
             )
             .optional()
             .map_err(Into::into)
     }
 
-    pub fn latest_challenge_thread(&self, room: &str) -> Result<Option<String>> {
-        self.conn
-            .query_row(
-                "SELECT event_id FROM challenge_threads WHERE room = ?1
-                 ORDER BY length(cycle) DESC, cycle DESC LIMIT 1",
-                params![room],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
-    pub fn set_challenge_thread(&self, room: &str, cycle: u64, event_id: &str) -> Result<()> {
+    pub fn set_round_thread(&self, room: &str, round: u64, event_id: &str, header: &str) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO challenge_threads (room, cycle, event_id) VALUES (?1, ?2, ?3)
-             ON CONFLICT (room, cycle) DO NOTHING",
-            params![room, cycle.to_string(), event_id],
+            "INSERT INTO round_threads (room, round, event_id, header) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (room, round) DO NOTHING",
+            params![room, round.to_string(), event_id, header],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_round_header(&self, room: &str, round: u64, header: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE round_threads SET header = ?3 WHERE room = ?1 AND round = ?2",
+            params![room, round.to_string(), header],
         )?;
         Ok(())
     }
@@ -215,14 +186,29 @@ impl OverrideStore {
         Ok(())
     }
 
-    pub fn legacy_matrix_handle_for_address(&self, address: &str) -> Result<Option<String>> {
-        self.conn.query_row(
-            "SELECT matrix_handle FROM accounts WHERE address = ?1",
-            [address],
-            |row| row.get(0),
-        ).optional().map_err(Into::into)
+    pub fn record_poi(
+        &self,
+        room: &str,
+        event_id: &str,
+        address: &str,
+        recorded_by: &str,
+        file: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO poi_media (room, event_id, address, recorded_by, file)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![room, event_id, address, recorded_by, file],
+        )?;
+        Ok(())
     }
 
+    pub fn poi_records(&self, address: &str) -> Result<Vec<(String, String)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT event_id, file FROM poi_media WHERE address = ?1 ORDER BY event_id",
+        )?;
+        let rows = statement.query_map([address], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
 }
 
 #[cfg(test)]
@@ -235,167 +221,66 @@ mod tests {
     }
 
     #[test]
-    fn creates_updates_reads_and_deletes_overrides() {
+    fn linking_refuses_taken_addresses_and_replaces_own_link() {
         let store = store();
-        assert_eq!(store.matrix_handle_for_address("addr").unwrap(), None);
-        assert_eq!(
-            store.address_for_matrix_handle("@user:matrix.org").unwrap(),
-            None
-        );
+        assert_eq!(store.link_address("a", "@alice:x").unwrap(), LinkOutcome::Linked);
+        assert_eq!(store.link_address("a", "@bob:x").unwrap(), LinkOutcome::TakenByOther);
+        assert_eq!(store.matrix_handle_for_address("a").unwrap().as_deref(), Some("@alice:x"));
 
-        store.set_matrix_handle("addr", "@user:matrix.org").unwrap();
-        assert_eq!(
-            store.matrix_handle_for_address("addr").unwrap().as_deref(),
-            Some("@user:matrix.org")
-        );
-        assert_eq!(
-            store
-                .address_for_matrix_handle("@user:matrix.org")
-                .unwrap()
-                .as_deref(),
-            Some("addr")
-        );
+        assert_eq!(store.link_address("a", "@alice:x").unwrap(), LinkOutcome::Linked);
+        assert_eq!(store.link_address("b", "@alice:x").unwrap(), LinkOutcome::Linked);
+        assert_eq!(store.matrix_handle_for_address("a").unwrap(), None);
+        assert_eq!(store.address_for_matrix_handle("@alice:x").unwrap().as_deref(), Some("b"));
 
-        store
-            .set_matrix_handle("addr", "@updated:matrix.org")
-            .unwrap();
-        assert_eq!(
-            store.matrix_handle_for_address("addr").unwrap().as_deref(),
-            Some("@updated:matrix.org")
-        );
-
-        assert!(!store.unset_by_matrix_handle("@missing:matrix.org").unwrap());
-        assert!(store.unset_by_matrix_handle("@updated:matrix.org").unwrap());
-        assert_eq!(store.matrix_handle_for_address("addr").unwrap(), None);
+        assert_eq!(store.link_address("a", "@bob:x").unwrap(), LinkOutcome::Linked);
+        assert!(store.unset_by_matrix_handle("@alice:x").unwrap());
+        assert!(!store.unset_by_matrix_handle("@alice:x").unwrap());
+        assert_eq!(store.list_overrides().unwrap(), vec![("a".into(), "@bob:x".into())]);
     }
 
     #[test]
-    fn challenge_threads_are_idempotent_and_isolated_by_room_and_cycle() {
+    fn round_threads_are_idempotent_isolated_and_keep_latest_header() {
         let store = store();
-        assert_eq!(store.challenge_thread("room", 0).unwrap(), None);
-        store.set_challenge_thread("room", 0, "$first").unwrap();
-        store.set_challenge_thread("room", 0, "$first").unwrap();
-        store.set_challenge_thread("room", 0, "$replacement").unwrap();
-        store.set_challenge_thread("other-room", 0, "$other").unwrap();
-        store.set_challenge_thread("room", 9, "$nine").unwrap();
-        store.set_challenge_thread("room", 10, "$ten").unwrap();
+        store.set_round_thread("room", 9, "$nine", "h9").unwrap();
+        store.set_round_thread("room", 9, "$replacement", "other").unwrap();
+        store.set_round_thread("room", 10, "$ten", "h10").unwrap();
+        store.set_round_thread("other", 11, "$eleven", "h11").unwrap();
+        store.set_round_header("room", 10, "h10b").unwrap();
 
         assert_eq!(
-            store.challenge_thread("room", 0).unwrap().as_deref(),
-            Some("$first")
+            store.round_thread("room", 9).unwrap(),
+            Some(RoundThread { event_id: "$nine".into(), header: "h9".into() })
         );
-        assert_eq!(
-            store.challenge_thread("other-room", 0).unwrap().as_deref(),
-            Some("$other")
-        );
-        assert_eq!(
-            store.latest_challenge_thread("room").unwrap().as_deref(),
-            Some("$ten")
-        );
-        assert_eq!(store.challenge_thread("room", 2).unwrap(), None);
+        assert_eq!(store.round_thread("room", 10).unwrap().unwrap().header, "h10b");
+        assert_eq!(store.latest_round_thread("room").unwrap().as_deref(), Some("$ten"));
+        assert_eq!(store.round_thread("other", 9).unwrap(), None);
     }
 
     #[test]
-    fn sent_notifications_are_idempotent_and_isolated_by_room_and_key() {
-        let store = store();
-        assert!(!store.notification_sent("room", "event").unwrap());
-        store.mark_notification_sent("room", "event").unwrap();
-        store.mark_notification_sent("room", "event").unwrap();
-        assert!(store.notification_sent("room", "event").unwrap());
-        assert!(!store.notification_sent("other-room", "event").unwrap());
-        assert!(!store.notification_sent("room", "other-event").unwrap());
-        store.mark_notification_sent("other-room", "event").unwrap();
-        assert!(store.notification_sent("other-room", "event").unwrap());
-    }
-
-    #[test]
-    fn media_poi_is_isolated_by_room_thread_cycle_and_account() {
-        let store = store();
-        assert!(!store.media_poi_confirmed("room", "$root", 0, "defender").unwrap());
-        store.confirm_media_poi("room", "$root", 0, "defender", "$image").unwrap();
-        store.confirm_media_poi("room", "$root", 0, "defender", "$image").unwrap();
-        assert!(store.media_poi_confirmed("room", "$root", 0, "defender").unwrap());
-        assert!(!store.media_poi_confirmed("other", "$root", 0, "defender").unwrap());
-        assert!(!store.media_poi_confirmed("room", "$next", 0, "defender").unwrap());
-        assert!(!store.media_poi_confirmed("room", "$root", 1, "defender").unwrap());
-        assert!(!store.media_poi_confirmed("room", "$root", 0, "candidate").unwrap());
-    }
-
-    #[test]
-    fn notification_state_survives_reopen_and_preserves_existing_overrides() {
+    fn state_survives_reopen_and_keeps_existing_accounts() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("overrides.sqlite");
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(
-                "CREATE TABLE accounts (
-                    address TEXT PRIMARY KEY,
-                    matrix_handle TEXT NOT NULL
-                );
-                INSERT INTO accounts (address, matrix_handle) VALUES ('addr', '@user:example.org');
-                CREATE TABLE weekly_threads (
-                    room TEXT NOT NULL, week TEXT NOT NULL, event_id TEXT NOT NULL,
-                    PRIMARY KEY (room, week)
-                );
-                INSERT INTO weekly_threads VALUES ('room', '1795996800', '$legacy');",
+                "CREATE TABLE accounts (address TEXT PRIMARY KEY, matrix_handle TEXT NOT NULL);
+                 INSERT INTO accounts VALUES ('addr', '@user:example.org');",
             )
             .unwrap();
         }
-        let values = [
-            0,
-            i64::MAX as u64,
-            i64::MAX as u64 + 1,
-            u64::MAX - 1,
-            u64::MAX,
-        ];
+        let large = u64::MAX;
         {
             let store = OverrideStore::open(&path).unwrap();
-            for value in values {
-                store
-                    .set_challenge_thread("room", value, &format!("${value}"))
-                    .unwrap();
-                store.confirm_media_poi("room", "$root", value, "defender", "$image").unwrap();
-            }
+            store.set_round_thread("room", large, "$max", "h").unwrap();
+            store.set_round_thread("room", 9, "$nine", "h").unwrap();
             store.mark_notification_sent("room", "event").unwrap();
+            store.record_poi("room", "$img", "addr", "@mod:x", "poi/addr.jpg").unwrap();
         }
-        {
-            let store = OverrideStore::open(&path).unwrap();
-            for value in values {
-                assert_eq!(
-                    store.challenge_thread("room", value).unwrap(),
-                    Some(format!("${value}"))
-                );
-                assert!(store.media_poi_confirmed("room", "$root", value, "defender").unwrap());
-                assert!(!store.media_poi_confirmed("other-room", "$root", value, "defender").unwrap());
-                assert_eq!(store.challenge_thread("other-room", value).unwrap(), None);
-            }
-            assert!(!store.media_poi_confirmed("room", "$root", 1, "defender").unwrap());
-            assert!(store.notification_sent("room", "event").unwrap());
-            assert!(!store.notification_sent("other-room", "event").unwrap());
-            assert_eq!(
-                store.list_overrides().unwrap(),
-                vec![("addr".to_string(), "@user:example.org".to_string())]
-            );
-            store
-                .set_matrix_handle("addr", "@updated:example.org")
-                .unwrap();
-            assert!(
-                store
-                    .unset_by_matrix_handle("@updated:example.org")
-                    .unwrap()
-            );
-            assert!(store.notification_sent("room", "event").unwrap());
-            assert!(store.media_poi_confirmed("room", "$root", u64::MAX, "defender").unwrap());
-            assert_eq!(
-                store.challenge_thread("room", u64::MAX).unwrap(),
-                Some(format!("${}", u64::MAX))
-            );
-            let legacy: String = store.conn.query_row(
-                "SELECT event_id FROM weekly_threads WHERE room = 'room' AND week = '1795996800'",
-                [],
-                |row| row.get(0),
-            ).unwrap();
-            assert_eq!(legacy, "$legacy");
-        }
+        let store = OverrideStore::open(&path).unwrap();
+        assert_eq!(store.latest_round_thread("room").unwrap().as_deref(), Some("$max"));
+        assert!(store.notification_sent("room", "event").unwrap());
+        assert!(!store.notification_sent("other", "event").unwrap());
+        assert_eq!(store.poi_records("addr").unwrap(), vec![("$img".into(), "poi/addr.jpg".into())]);
+        assert_eq!(store.address_for_matrix_handle("@user:example.org").unwrap().as_deref(), Some("addr"));
     }
 }

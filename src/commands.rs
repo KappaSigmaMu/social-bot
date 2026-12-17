@@ -1,8 +1,9 @@
 use crate::chain::{ChainData, Society};
 use crate::messages::{
-    candidate_not_found_message, candidates_message, defender_message, head_message,
-    intake_countdown_message, member_info_message, period_message, skeptics_message,
+    candidates_message, defender_message, head_message, member_info_message,
+    round_countdown_message, skeptics_message,
 };
+use crate::store::LinkOutcome;
 use anyhow::Result;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,7 +20,6 @@ where
     let Some(command_text) = text.strip_prefix(prefix) else {
         return Ok(None);
     };
-
     let mut parts = command_text.split_whitespace();
     let Some(command) = parts.next() else {
         return Ok(None);
@@ -27,59 +27,16 @@ where
 
     let response = match command {
         "ping" => ping_response(server_timestamp_ms),
-        "defender" => {
-            let defender = society.get_defending().await?;
-            match defender.address_or_handle {
-                Some(_) => defender_message(&defender, true),
-                None => "**Defender:** none".to_owned(),
-            }
-        }
+        "defender" => defender_message(&society.get_defending().await?),
         "info" => {
             let Some(address) = parts.next() else {
-                return Ok(Some("Usage: `!info <address>`".to_owned()));
+                return Ok(Some(format!("Usage: `{prefix}info <address>`")));
             };
-            let info = society.get_member_info(address).await?;
-            member_info_message(&info, true)
+            member_info_message(&society.get_member_info(address).await?, true)
         }
-        "candidates" => {
-            let candidates = society.get_candidates().await?;
-            if let Some(address) = parts.next() {
-                match candidates.iter().find(|candidate| candidate.address_or_handle == address) {
-                    Some(candidate) => candidates_message(std::slice::from_ref(candidate)),
-                    None => candidate_not_found_message(address),
-                }
-            } else {
-                candidates_message(&candidates)
-            }
-        }
+        "candidates" => candidates_message(&society.get_candidates().await?),
         "head" => head_message(society.get_head_display().await?.as_deref()),
-        "set_address" => {
-            let usage = format!("Usage: `{prefix}set_address <address> [signature]`");
-            let Some(address) = parts.next() else {
-                return Ok(Some(usage));
-            };
-            let signature = parts.next();
-            if parts.next().is_some() {
-                return Ok(Some(usage));
-            }
-            let Some(account) = crate::ss58::decode_account_id(address) else {
-                return Ok(Some(format!("Could not link `{address}`: invalid SS58 address.")));
-            };
-            let address = crate::ss58::encode_account_id(&account, 2);
-            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-            let store = society.notification_store();
-            let store = store.lock().map_err(|_| anyhow::anyhow!("override store lock poisoned"))?;
-            if let Some(signature) = signature {
-                if store.verify_address_challenge(&address, sender, signature, now)? {
-                    format!("Linked `{address}` to {sender}.")
-                } else {
-                    format!("Invalid, expired, or already used signature. Request a fresh challenge with `{prefix}set_address {address}`.")
-                }
-            } else {
-                let challenge = store.issue_address_challenge(&address, sender, now)?;
-                format!("Sign this exact UTF-8 message with your sr25519 Kusama account (expires in 10 minutes):\n\n{challenge}\n\nFor polkadot.js signRaw, use type `bytes` and data `0x{}`. Wallet `<Bytes>` wrapping is supported. Then send `{prefix}set_address {address} <signature>` from {sender}. Never send your seed or private key.", hex::encode(&challenge))
-            }
-        }
+        "set_address" => set_address(society, prefix, sender, parts.next(), parts.next()).await?,
         "unset_address" => {
             if society.unset_matrix_handle(sender)? {
                 format!("Removed address link for {sender}.")
@@ -88,44 +45,48 @@ where
             }
         }
         "me" => match society.get_address_for_matrix_handle(sender)? {
-            Some(address) => {
-                let info = society.get_member_info(&address).await?;
-                member_info_message(&info, false)
-            }
-            None => "No address linked yet. Use `!set_address <address>`.\nOn-chain identities are not supported by `!me`.".to_owned(),
+            Some(address) => member_info_message(&society.get_member_info(&address).await?, false),
+            None => format!("No address linked yet. Use `{prefix}set_address <address>`."),
         },
-        "period" => {
-            let period = society.get_candidate_period().await?;
-            let defender = society.get_defending().await?;
-            let candidates = society.get_candidates().await?;
-            let head = society.get_head_display().await?;
-            let candidate_skeptic = society.get_candidate_skeptic().await?;
-            period_message(
-                &period,
-                &defender,
-                &candidates,
-                head.as_deref(),
-                candidate_skeptic.as_deref(),
-                false,
-            )
-        }
         "countdown" => {
-            let (relay_block, next_intake_at) = society.get_intake_countdown().await?;
-            let blocks_remaining = next_intake_at.saturating_sub(relay_block);
-            intake_countdown_message(blocks_remaining, next_intake_at)
+            let (relay_block, round_end) = society.get_intake_countdown().await?;
+            let round = society.round_count().await?;
+            round_countdown_message(round, round_end.saturating_sub(relay_block), round_end)
         }
         "skeptics" | "skeptic" => {
             let defender = society.get_defending().await?;
             let candidate_skeptic = society.get_candidate_skeptic().await?;
-            skeptics_message(
-                defender.skeptic.as_deref(),
-                candidate_skeptic.as_deref(),
-            )
+            skeptics_message(defender.skeptic.as_deref(), candidate_skeptic.as_deref())
         }
         _ => return Ok(None),
     };
-
     Ok(Some(response))
+}
+
+async fn set_address<C: ChainData>(
+    society: &Society<C>,
+    prefix: &str,
+    sender: &str,
+    address: Option<&str>,
+    extra: Option<&str>,
+) -> Result<String> {
+    let (Some(address), None) = (address, extra) else {
+        return Ok(format!("Usage: `{prefix}set_address <address>`"));
+    };
+    let Some(account) = crate::ss58::decode_account_id(address) else {
+        return Ok(format!("Could not link `{address}`: invalid SS58 address."));
+    };
+    let address = crate::ss58::encode_account_id(&account, 2);
+    if society.get_founder().await?.as_deref() == Some(address.as_str()) {
+        return Ok("This address is reserved and can't be linked.".to_owned());
+    }
+    Ok(match society.link_address(&address, sender)? {
+        LinkOutcome::Linked => format!("Linked `{address}` to {sender}."),
+        LinkOutcome::TakenByOther => {
+            "This address is already linked to another account. Ping a moderator if this is a mix-up."
+                .to_owned()
+        }
+    })
 }
 
 fn ping_response(server_timestamp_ms: Option<u64>) -> String {
@@ -136,295 +97,117 @@ fn ping_response(server_timestamp_ms: Option<u64>) -> String {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or_default();
-    let roundtrip = now.saturating_sub(server_timestamp_ms);
-    format!("Pong! ({roundtrip} ms)")
+    format!("Pong! ({} ms)", now.saturating_sub(server_timestamp_ms))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chain::tests::FakeChain;
+    use crate::chain::tests::{CANDIDATE, DEFENDER, FakeChain, MEMBER};
     use crate::models::{Candidate, Tally};
     use crate::store::OverrideStore;
-    use tempfile::NamedTempFile;
 
-    const MEMBER: &str = "FUfBKr2pDxKrxmExGp4hjU6St4BDgffzKcyAqv6pruGnez1";
-    const CANDIDATE: &str = "G75yJUM2TveDikvysHHW5XhkP35gXqDAsgRLYQTh3gVDir9";
-    const DEFENDER: &str = "DGE8ATd2NaitqX4jdvZNXFNMmY9Qui6swnfoheCiz7efWGG";
+    fn society(chain: FakeChain) -> Society<FakeChain> {
+        Society::new(chain, OverrideStore::open(":memory:").unwrap())
+    }
 
-    fn test_society(chain: FakeChain) -> Society<FakeChain> {
-        let file = NamedTempFile::new().unwrap();
-        let path = file.into_temp_path().keep().unwrap();
-        Society::new(chain, OverrideStore::open(path).unwrap())
+    async fn run(society: &Society<FakeChain>, sender: &str, text: &str) -> Option<String> {
+        handle_command(society, "!", sender, text, None).await.unwrap()
     }
 
     #[tokio::test]
-    async fn handles_signed_set_and_me_commands() {
-        let key = schnorrkel::MiniSecretKey::from_bytes(&[7; 32]).unwrap()
-            .expand_to_keypair(schnorrkel::ExpansionMode::Ed25519);
-        let address = crate::ss58::encode_account_id(&key.public.to_bytes(), 2);
+    async fn set_address_links_refuses_taken_and_reserved_addresses() {
         let mut chain = FakeChain::default();
-        chain.members.insert(address.clone());
-        let society = test_society(chain);
-        let sender = "@testuser:matrix.org";
-        let response = handle_command(&society, "!", sender, &format!("!set_address {address}"), None)
-            .await.unwrap().unwrap();
-        assert_eq!(society.get_address_for_matrix_handle(sender).unwrap(), None);
-        let data = response.split("data `0x").nth(1).unwrap().split('`').next().unwrap();
-        let signature = key.sign_simple(b"substrate", &hex::decode(data).unwrap()).to_bytes();
-        let command = format!("!set_address {address} 0x{}", hex::encode(signature));
-        assert!(handle_command(&society, "!", sender, &command, None).await.unwrap().unwrap().contains("Linked"));
-        assert!(handle_command(&society, "!", sender, &command, None).await.unwrap().unwrap().contains("already used"));
-        let response = handle_command(&society, "!", sender, "!me", None).await.unwrap().unwrap();
-        assert!(response.contains("· Status: member"));
-    }
-
-    #[tokio::test]
-    async fn filters_single_candidate() {
-        let mut chain = FakeChain::default();
-        chain.candidates.push(Candidate {
-            address_or_handle: MEMBER.to_owned(),
-            bid_plancks: 2_000_000_000_000,
-            tally: Tally {
-                approvals: 7,
-                rejections: 3,
-            },
-        });
-        let society = test_society(chain);
-
-        let response = handle_command(
-            &society,
-            "!",
-            "@testuser:matrix.org",
-            &format!("!candidates {MEMBER}"),
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(response.contains("7 approvals"));
-        assert!(response.contains("2 KSM"));
-    }
-
-    #[tokio::test]
-    async fn ignores_non_commands_empty_commands_and_unknown_commands() {
-        let society = test_society(FakeChain::default());
-
-        assert!(
-            handle_command(&society, "!", "@testuser:matrix.org", "hello", None)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!", None)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!unknown", None)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn handles_usage_and_failure_branches() {
-        let society = test_society(FakeChain::default());
-
+        chain.members.insert(MEMBER.to_owned());
+        chain.founder = Some(DEFENDER.to_owned());
+        let society = society(chain);
+        let alice = "@alice:matrix.org";
         assert_eq!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!info", None)
-                .await
-                .unwrap()
-                .unwrap(),
-            "Usage: `!info <address>`"
+            run(&society, alice, &format!("!set_address {MEMBER}")).await.unwrap(),
+            format!("Linked `{MEMBER}` to {alice}.")
+        );
+        assert!(run(&society, alice, "!me").await.unwrap().contains("· Status: member"));
+        assert_eq!(
+            run(&society, "@bob:matrix.org", &format!("!set_address {MEMBER}")).await.unwrap(),
+            "This address is already linked to another account. Ping a moderator if this is a mix-up."
         );
         assert_eq!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!set_address", None)
-                .await
-                .unwrap()
-                .unwrap(),
-            "Usage: `!set_address <address> [signature]`"
+            run(&society, "@bob:matrix.org", &format!("!set_address {DEFENDER}")).await.unwrap(),
+            "This address is reserved and can't be linked."
         );
-        assert!(
-            handle_command(
-                &society,
-                "!",
-                "@testuser:matrix.org",
-                "!set_address not-an-address",
-                None,
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .contains("Could not link")
-        );
-        assert!(
-            handle_command(
-                &society,
-                "!",
-                "@testuser:matrix.org",
-                "!unset_address",
-                None
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .contains("No address link to remove")
-        );
-        assert!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!me", None)
-                .await
-                .unwrap()
-                .unwrap()
-                .contains("No address linked yet")
-        );
+        run(&society, alice, &format!("!set_address {CANDIDATE}")).await.unwrap();
+        assert_eq!(society.get_address_for_matrix_handle(alice).unwrap().as_deref(), Some(CANDIDATE));
+        assert!(run(&society, "@bob:matrix.org", &format!("!set_address {MEMBER}")).await.unwrap().starts_with("Linked"));
     }
 
     #[tokio::test]
-    async fn handles_chain_backed_read_commands() {
+    async fn usage_and_failure_replies() {
+        let society = society(FakeChain::default());
+        let user = "@user:matrix.org";
+        assert_eq!(run(&society, user, "!info").await.unwrap(), "Usage: `!info <address>`");
+        assert_eq!(run(&society, user, "!set_address").await.unwrap(), "Usage: `!set_address <address>`");
+        assert_eq!(run(&society, user, &format!("!set_address {MEMBER} 0xsig")).await.unwrap(), "Usage: `!set_address <address>`");
+        assert!(run(&society, user, "!set_address nope").await.unwrap().contains("invalid SS58 address"));
+        assert!(run(&society, user, "!unset_address").await.unwrap().contains("No address link to remove"));
+        assert_eq!(run(&society, user, "!me").await.unwrap(), "No address linked yet. Use `!set_address <address>`.");
+        for ignored in ["hello", "!", "!unknown", "!period"] {
+            assert_eq!(run(&society, user, ignored).await, None, "{ignored}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chain_backed_read_commands() {
         let mut chain = FakeChain::default();
         chain.members.insert(MEMBER.to_owned());
         chain.candidates.push(Candidate {
             address_or_handle: CANDIDATE.to_owned(),
             bid_plancks: 3_250_000_000_000,
-            tally: Tally {
-                approvals: 9,
-                rejections: 4,
-            },
+            tally: Tally { approvals: 9, rejections: 4 },
         });
         chain.defender = Some(DEFENDER.to_owned());
         chain.defender_skeptic = Some(MEMBER.to_owned());
         chain.candidate_skeptic = Some(CANDIDATE.to_owned());
         chain.head = Some(MEMBER.to_owned());
-        chain.founder = Some(MEMBER.to_owned());
-        chain.block_number = 1;
-        chain.next_intake_at = Some(1_005);
         chain.strikes.insert(MEMBER.to_owned(), 5);
-        chain
-            .identities
-            .insert(MEMBER.to_owned(), "@member:matrix.org".to_owned());
-        let society = test_society(chain);
+        chain.identities.insert(MEMBER.to_owned(), "@member:matrix.org".to_owned());
+        let society = society(chain);
+        let user = "@user:matrix.org";
 
-        let ping = handle_command(&society, "!", "@testuser:matrix.org", "!ping", Some(0))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(ping.starts_with("Pong! ("));
-
-        assert!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!defender", None)
-                .await
-                .unwrap()
-                .unwrap()
-                .contains("1 approvals · 2 rejections")
-        );
+        assert!(handle_command(&society, "!", user, "!ping", Some(0)).await.unwrap().unwrap().starts_with("Pong! ("));
         assert_eq!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!head", None)
-                .await
-                .unwrap()
-                .unwrap(),
-            format!("**Head:** `{MEMBER} (@member:matrix.org)`")
+            run(&society, user, "!defender").await.unwrap(),
+            format!("**Defender:** `{DEFENDER}`\n· 1 approval · 2 rejections")
         );
-        assert!(
-            handle_command(
-                &society,
-                "!",
-                "@testuser:matrix.org",
-                &format!("!info {MEMBER}"),
-                None,
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .contains("· Strikes: 5")
-        );
-        assert!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!period", None)
-                .await
-                .unwrap()
-                .unwrap()
-                .contains("**Voting**")
-        );
-        assert!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!countdown", None)
-                .await
-                .unwrap()
-                .unwrap()
-                .contains("Next intake in")
-        );
-        assert!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!skeptics", None)
-                .await
-                .unwrap()
-                .unwrap()
-                .contains("**Defender skeptic:**")
-        );
-        assert!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!skeptic", None)
-                .await
-                .unwrap()
-                .unwrap()
-                .contains("**Candidate skeptic:**")
+        assert_eq!(run(&society, user, "!head").await.unwrap(), format!("**Head:** `{MEMBER} (@member:matrix.org)`"));
+        assert!(run(&society, user, &format!("!info {MEMBER}")).await.unwrap().contains("· Strikes: 5"));
+        let all = run(&society, user, "!candidates").await.unwrap();
+        assert!(all.contains("3.25 KSM · 9 approvals · 4 rejections"));
+        assert_eq!(run(&society, user, &format!("!candidates {MEMBER}")).await.unwrap(), all);
+        assert!(run(&society, user, "!skeptic").await.unwrap().contains("**Candidate skeptic:**"));
+    }
+
+    #[tokio::test]
+    async fn countdown_runs_to_the_round_end_in_relay_blocks() {
+        let chain = FakeChain {
+            block_number: 999_999,
+            relay_block_number: 1,
+            next_intake_at: Some(1_005),
+            round_count: 159,
+            ..FakeChain::default()
+        };
+        let society = society(chain);
+        assert_eq!(
+            run(&society, "@user:matrix.org", "!countdown").await.unwrap(),
+            "ROUND 159 ends in 0 days, 1 hour, 40 minutes and 24 seconds (at block 1,005)"
         );
     }
 
     #[tokio::test]
-    async fn countdown_uses_relay_block_number() {
-        let mut chain = FakeChain::default();
-        chain.block_number = 999_999;
-        chain.relay_block_number = 1;
-        chain.next_intake_at = Some(1_005);
-        let society = test_society(chain);
-
-        assert_eq!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!countdown", None)
-                .await
-                .unwrap()
-                .unwrap(),
-            "Next intake in 0 days, 1 hour, 40 minutes and 24 seconds (at block 1005)"
-        );
-    }
-
-    #[tokio::test]
-    async fn handles_absent_chain_values() {
-        let society = test_society(FakeChain::default());
-
-        assert_eq!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!defender", None)
-                .await
-                .unwrap()
-                .unwrap(),
-            "**Defender:** none"
-        );
-        assert_eq!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!head", None)
-                .await
-                .unwrap()
-                .unwrap(),
-            "**Head:** none"
-        );
-        assert!(
-            handle_command(&society, "!", "@testuser:matrix.org", "!skeptics", None)
-                .await
-                .unwrap()
-                .unwrap()
-                .contains("none")
-        );
-        assert!(
-            handle_command(
-                &society,
-                "!",
-                "@testuser:matrix.org",
-                &format!("!candidates {CANDIDATE}"),
-                None,
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .contains("No candidate matching")
-        );
+    async fn absent_chain_values() {
+        let society = society(FakeChain::default());
+        let user = "@user:matrix.org";
+        assert_eq!(run(&society, user, "!defender").await.unwrap(), "**Defender:** none");
+        assert_eq!(run(&society, user, "!head").await.unwrap(), "**Head:** none");
+        assert_eq!(run(&society, user, "!candidates").await.unwrap(), "**Candidates**\nNone.");
     }
 }

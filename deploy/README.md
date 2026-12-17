@@ -79,6 +79,7 @@ MATRIX_HOMESERVER=https://matrix.org
 RPC_URL=wss://asset-hub-kusama-rpc.n.dwellir.com
 PEOPLE_RPC_URL=wss://people-kusama-rpc.n.dwellir.com
 DB_PATH=/data/society_overrides.db
+POI_DIR=/data/poi
 PREFIX=!
 RUST_LOG=info
 ```
